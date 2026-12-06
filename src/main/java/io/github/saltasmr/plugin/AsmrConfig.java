@@ -152,7 +152,7 @@ public final class AsmrConfig implements AsmrService.Settings {
     private static final java.util.Set<Integer> CACHE_PRESETS =
             java.util.Set.of(0, 250, 500, 1024, 2048, 4096, 8192, UNLIMITED_CACHE_MB);
 
-    /** v6：下载目录（空串表示未设置，首次下载时弹目录选择框）。 */
+    /** v6/v18：存储目录（作品下载与本地字幕；空串表示未设置，首次下载时弹目录选择框）。 */
     @Override
     public String downloadDir() {
         String value = readString("download.dir", "");
@@ -179,6 +179,46 @@ public final class AsmrConfig implements AsmrService.Settings {
         Integer value = readInteger("download.concurrency", 3);
         int count = value == null ? 3 : value;
         return count >= 1 && count <= 5 ? count : 3;
+    }
+
+    /** v21：历史浏览默认保存条数。 */
+    public static final int DEFAULT_HISTORY_LIMIT = 20;
+
+    /** v21：历史浏览保存条数白名单（0 = 不记录）。 */
+    private static final java.util.List<Integer> HISTORY_LIMITS =
+            java.util.List.of(0, 10, 20, 50, 100, 200);
+
+    /** v21：历史浏览保存条数白名单裁剪；非法/缺失回退 20。 */
+    public static int normalizeHistoryLimit(Integer value) {
+        return value != null && HISTORY_LIMITS.contains(value)
+                ? value
+                : DEFAULT_HISTORY_LIMIT;
+    }
+
+    /** v21：历史浏览保存条数（0=不记录；白名单 0/10/20/50/100/200，默认 20）。 */
+    @Override
+    public int historyLimit() {
+        return normalizeHistoryLimit(readInteger("ui.historyLimit", DEFAULT_HISTORY_LIMIT));
+    }
+
+    /**
+     * v21：历史浏览存储文件（配置目录/history.json，与 config.json 同目录）。
+     * 宿主不可用时返回 null，由 {@link AsmrHistoryStore} 回退临时目录。
+     */
+    public java.nio.file.Path historyFile() {
+        if (helper == null) {
+            return null;
+        }
+        try {
+            java.nio.file.Path configPath = helper.getConfigPath();
+            if (configPath == null) {
+                return null;
+            }
+            java.nio.file.Path parent = configPath.toAbsolutePath().getParent();
+            return parent == null ? null : parent.resolve(AsmrHistoryStore.FILE_NAME);
+        } catch (Throwable failure) {
+            return null;
+        }
     }
 
     /**

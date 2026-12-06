@@ -14,7 +14,9 @@ import io.github.saltasmr.host.HostEngineLink;
 import io.github.saltasmr.host.HostPlayback;
 import io.github.saltasmr.host.HostProbe;
 import io.github.saltasmr.host.HostStreamAdapter;
+import io.github.saltasmr.host.LocalFileRanges;
 import io.github.saltasmr.host.LocalMediaItems;
+import io.github.saltasmr.host.LocalPlaybackPlan;
 import io.github.saltasmr.media.AsmrLocalTrack;
 import io.github.saltasmr.media.AsmrMedia;
 import io.github.saltasmr.host.PlaybackCoverFile;
@@ -156,6 +158,7 @@ public final class HostAbiProbe {
         verifyMediaDiskCache();
         verifyMediaCacheIntegration();
         verifyLocalPlayback(loader, result);
+        verifyLocalCoverPlayback(loader, result);
         verifyHostPlaybackLifecycle(loader, result);
         verifyRequestScopeThreads();
         verifyCoverFile();
@@ -883,6 +886,173 @@ public final class HostAbiProbe {
                 indexPlayback.close();
             }
         } finally {
+            deleteTree(directory);
+        }
+    }
+
+    private static byte[] pngCover() {
+        byte[] png = new byte[33];
+        System.arraycopy(new byte[]{(byte) 137, 80, 78, 71, 13, 10, 26, 10}, 0, png, 0, 8);
+        png[11] = 13;
+        png[12] = 'I';
+        png[13] = 'H';
+        png[14] = 'D';
+        png[15] = 'R';
+        png[16] = 0;
+        png[17] = 0;
+        png[18] = 0;
+        png[19] = 32;
+        png[20] = 0;
+        png[21] = 0;
+        png[22] = 0;
+        png[23] = 16;
+        return png;
+    }
+
+    private static boolean containsBytes(byte[] haystack, byte[] needle) {
+        if (haystack == null || needle == null || needle.length == 0 || haystack.length < needle.length) {
+            return false;
+        }
+        for (int offset = 0; offset <= haystack.length - needle.length; offset++) {
+            boolean match = true;
+            for (int index = 0; index < needle.length; index++) {
+                if (haystack[offset + index] != needle[index]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Local playback with cover: item path becomes a generated cover FLAC, the interceptor maps that
+     * path back to the downloaded audio file through offline local-file callbacks. The fake local
+     * stream factory proves no network stream factory is touched.
+     */
+    private static void verifyLocalCoverPlayback(ClassLoader loader, HostProbe.Result result)
+            throws Exception {
+        Path directory = Path.of("build", "probe-local-cover").toAbsolutePath();
+        deleteTree(directory);
+        Files.createDirectories(directory);
+        Path coverRoot = Path.of("build", "probe-tmp").toAbsolutePath();
+        Files.createDirectories(coverRoot);
+        String previousTempRoot = System.getProperty(PlaybackCoverFile.TEMP_ROOT_PROPERTY);
+        System.setProperty(PlaybackCoverFile.TEMP_ROOT_PROPERTY, coverRoot.toString());
+        try {
+            Path wav = directory.resolve("cover-track.wav");
+            Files.write(wav, wavBytes(4096));
+            Path plain = directory.resolve("plain-track.wav");
+            Files.write(plain, wavBytes(128));
+            byte[] cover = pngCover();
+            List<AsmrLocalTrack> tracks = List.of(
+                    new AsmrLocalTrack("saltasmr:local:7:1", "Covered", "Circle", "Album", "Circle",
+                            wav, -1L, cover),
+                    new AsmrLocalTrack("saltasmr:local:7:2", "Plain", "Circle", "Album", "Circle",
+                            plain, -1L, null));
+            AtomicInteger networkCalls = new AtomicInteger();
+            Path[] localAudio = new Path[1];
+            HostStreamAdapter adapter = new HostStreamAdapter(result, () -> true,
+                    (uri, flags) -> {
+                        networkCalls.incrementAndGet();
+                        return Integer.valueOf(5);
+                    },
+                    (audioFile, flags) -> {
+                        localAudio[0] = audioFile;
+                        return Integer.valueOf(77);
+                    });
+            LocalPlaybackPlan plan = LocalPlaybackPlan.create(result.mediaFactory(), adapter, tracks);
+            try {
+                List<Object> items = plan.items();
+                String[] covered = result.mediaFactory().read(items.get(0));
+                String[] plainInfo = result.mediaFactory().read(items.get(1));
+                Path coverPath = Path.of(covered[5]);
+                check("local-cover.item-id", "saltasmr:local:7:1".equals(covered[0])
+                        && "Covered".equals(covered[1]), "id=key kept for lyrics/UI");
+                check("local-cover.path-is-flac", !covered[5].equals(wav.toString())
+                                && PlaybackCoverFile.isPath(covered[5]) && Files.isRegularFile(coverPath),
+                        "covered track path=generated cover FLAC");
+                check("local-cover.binding", adapter.hasLocalBinding(covered[5])
+                                && wav.equals(adapter.localBinding(covered[5])),
+                        "cover FLAC path bound to the downloaded audio file");
+                check("local-cover.plain-fallback", plain.toString().equals(plainInfo[5])
+                                && !adapter.hasLocalBinding(plainInfo[5]),
+                        "no cover -> direct local audio path and no binding");
+                byte[] flac = Files.readAllBytes(coverPath);
+                check("local-cover.flac-magic", flac.length > 42 && flac[0] == 'f' && flac[1] == 'L'
+                                && flac[2] == 'a' && flac[3] == 'C',
+                        flac.length + " bytes, fLaC cover container");
+                check("local-cover.flac-picture", containsBytes(flac,
+                                "image/png".getBytes(StandardCharsets.US_ASCII)) && containsBytes(flac, cover),
+                        "FLAC PICTURE block embeds the cover image bytes");
+
+                Object stream = interceptorCreateStream(loader, adapter, items.get(0));
+                check("local-cover.interceptor-local", stream != null
+                                && kotlinResult(loader, stream, "isSuccess-impl")
+                                && wav.equals(localAudio[0]) && networkCalls.get() == 0,
+                        "interceptor created a native stream from local audio, no network factory call");
+
+                long total = Files.size(wav);
+                byte[] all = Files.readAllBytes(wav);
+                LocalFileRanges.Result head = LocalFileRanges.read(wav, "bytes=0-1023");
+                check("local-cover.range-0-1023", head.status() == 206 && head.total() == total
+                                && head.first() == 0 && head.last() == 1023
+                                && Arrays.equals(head.body(), Arrays.copyOfRange(all, 0, 1024))
+                                && ("bytes 0-1023/" + total).equals(head.contentRange()),
+                        "206 + Content-Range, bytes match local file");
+                LocalFileRanges.Result openEnded = LocalFileRanges.read(wav, "bytes=1000-");
+                check("local-cover.range-1000-end", openEnded.status() == 206
+                                && openEnded.first() == 1000 && openEnded.last() == total - 1
+                                && Arrays.equals(openEnded.body(),
+                                Arrays.copyOfRange(all, 1000, (int) total)),
+                        "open-ended range -> 206 to EOF, seek position honored");
+                LocalFileRanges.Result unsatisfiable = LocalFileRanges.read(wav, "bytes=" + total + "-");
+                check("local-cover.range-416", unsatisfiable.status() == 416
+                                && ("bytes */" + total).equals(unsatisfiable.contentRange()),
+                        "out-of-bounds range -> 416 Content-Range");
+                LocalFileRanges.Result suffix = LocalFileRanges.read(wav, "bytes=-256");
+                check("local-cover.range-suffix", suffix.status() == 206
+                                && Arrays.equals(suffix.body(),
+                                Arrays.copyOfRange(all, (int) total - 256, (int) total)),
+                        "suffix range -> 206 last 256 bytes");
+                LocalFileRanges.Result whole = LocalFileRanges.readAll(wav);
+                check("local-cover.range-full", whole.status() == 200
+                                && Arrays.equals(whole.body(), all), "full local read -> 200");
+                check("local-cover.no-network", networkCalls.get() == 0,
+                        "no network stream factory calls for local cover playback");
+
+                plan.close();
+                plan.close();
+                check("local-cover.close-idempotent", !adapter.hasLocalBinding(covered[5])
+                                && !Files.exists(coverPath),
+                        "binding removed, cover FLAC cleaned, repeated close safe");
+            } finally {
+                plan.close();
+                adapter.close();
+            }
+
+            List<AsmrLocalTrack> invalid = List.of(new AsmrLocalTrack("saltasmr:local:7:3", "Bad",
+                    "Circle", "Album", "Circle", wav, -1L, new byte[]{1, 2, 3}));
+            HostStreamAdapter fallbackAdapter = new HostStreamAdapter(result, () -> true,
+                    (uri, flags) -> Integer.valueOf(5), (audioFile, flags) -> Integer.valueOf(77));
+            LocalPlaybackPlan fallback = LocalPlaybackPlan.create(result.mediaFactory(),
+                    fallbackAdapter, invalid);
+            try {
+                String[] info = result.mediaFactory().read(fallback.items().get(0));
+                check("local-cover.invalid-fallback", wav.toString().equals(info[5])
+                                && !fallback.hasCovers() && !fallbackAdapter.hasLocalBinding(info[5]),
+                        "unusable cover bytes -> direct local audio, no error");
+            } finally {
+                fallback.close();
+                fallbackAdapter.close();
+            }
+        } finally {
+            if (previousTempRoot == null) {
+                System.clearProperty(PlaybackCoverFile.TEMP_ROOT_PROPERTY);
+            } else {
+                System.setProperty(PlaybackCoverFile.TEMP_ROOT_PROPERTY, previousTempRoot);
+            }
             deleteTree(directory);
         }
     }

@@ -92,8 +92,15 @@ public final class LyricsManualSelectionContractTest {
         AsmrWorkDetail crossOnly = detail(9002L,
                 List.of(new AsmrAudioFile(1L, "9002/1", "x.mp3", "http://test/x", 1L, "d1")),
                 List.of(new AsmrTextFile("9002/t1", "x.vtt", T1_URL, 1L, "d2")));
-        AsmrTestSupport.checkEquals(null, AsmrLyrics.matchSubtitle(crossOnly, "x.mp3"),
-                "目录已知但字幕在别的目录时不自动跨目录");
+        AsmrTextFile crossFallback = AsmrLyrics.matchSubtitle(crossOnly, "x.mp3");
+        AsmrTestSupport.check(crossFallback != null && "9002/t1".equals(crossFallback.hash()),
+                "v19 跨目录同名回退：其它目录同基名字幕可命中");
+
+        AsmrWorkDetail differentBase = detail(9002L,
+                List.of(new AsmrAudioFile(1L, "9002/1", "y.mp3", "http://test/y", 1L, "d1")),
+                List.of(new AsmrTextFile("9002/t2", "zzz.vtt", T1_URL, 1L, "d2")));
+        AsmrTestSupport.checkEquals(null, AsmrLyrics.matchSubtitle(differentBase, "y.mp3"),
+                "跨目录回退不误配不同基名");
 
         AsmrWorkDetail scriptsOnly = detail(9003L,
                 List.of(new AsmrAudioFile(1L, "9003/1", "s.wav", "http://test/s", 1L, "d")),

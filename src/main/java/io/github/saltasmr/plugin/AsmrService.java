@@ -28,6 +28,7 @@ import io.github.saltasmr.asmr.AsmrUser;
 import io.github.saltasmr.asmr.AsmrWork;
 import io.github.saltasmr.asmr.AsmrWorkDetail;
 import io.github.saltasmr.media.AsmrMedia;
+import io.github.saltasmr.nativeui.NativeUiLog;
 import io.github.saltasmr.playback.AsmrPlayback;
 
 /**
@@ -171,12 +172,22 @@ public final class AsmrService implements AutoCloseable {
         default int cacheMaxMb() {
             return 1024;
         }
+
+        /** v21：历史浏览保存条数（0=不记录；白名单 0/10/20/50/100/200，默认 20）。 */
+        default int historyLimit() {
+            return AsmrConfig.DEFAULT_HISTORY_LIMIT;
+        }
     }
 
     /** 连接超时（毫秒）。 */
     public static final int DEFAULT_TIMEOUT_MS = 15_000;
     /** 封面内存缓存条目数上限（字节预算为主，见 coverCacheLimitBytes）。 */
     private static final int COVER_CACHE_SIZE = 256;
+
+    /** v17：作品详情短期缓存条目数上限（LRU，歌词 Provider / 播放路径复用）。 */
+    private static final int DETAIL_CACHE_SIZE = 8;
+    /** v17：作品详情短期缓存默认 TTL（10 分钟）；实例字段可被测试调整。 */
+    private static final long DETAIL_CACHE_TTL_NANOS = 10L * 60L * 1_000_000_000L;
 
     private final Settings settings;
     private final Api injectedApi;
@@ -199,8 +210,12 @@ public final class AsmrService implements AutoCloseable {
     private volatile String lastPlaybackSuccess = "";
     /** v5：最近一次成功提交到 Salt 队列的 ASMR.ONE 作品 ID（0 = 还没播过）。 */
     private volatile long lastPlayedWorkId;
+    /** v20：最近一次成功播放是否来自本地（已下载）音频（供「返回当前播放」兜底/日志）。 */
+    private volatile boolean lastPlayedLocal;
     /** v12：多下载任务管理器（懒创建；插件停止时取消并清理临时文件）。 */
     private volatile AsmrDownloads.Manager downloadManager;
+    /** v21：历史浏览存储（懒创建；文件位置由配置目录决定，不可用时回退临时目录）。 */
+    private volatile AsmrHistoryStore history;
 
     private final Object coverLock = new Object();
     private final Map<String, byte[]> coverCache = new LinkedHashMap<>(64, 0.75f, true) {
@@ -212,6 +227,24 @@ public final class AsmrService implements AutoCloseable {
         }
     };
     private final Map<String, CompletableFuture<byte[]>> coversInFlight = new ConcurrentHashMap<>();
+
+    /** v17：作品详情短期缓存锁（LRU + 10 分钟 TTL，供歌词回调/播放路径复用，避免重复网络）。 */
+    private final Object detailCacheLock = new Object();
+    /** v17：workId → 已成功拉取过的详情（有界 LRU，最多 {@link #DETAIL_CACHE_SIZE} 个作品）。 */
+    private final Map<Long, CachedDetail> detailCache = new LinkedHashMap<>(16, 0.75f, true) {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, CachedDetail> eldest) {
+            return size() > DETAIL_CACHE_SIZE;
+        }
+    };
+    /** v17：详情缓存 TTL（纳秒；默认 10 分钟，测试可通过反射调小）。 */
+    private volatile long detailCacheTtlNanos = DETAIL_CACHE_TTL_NANOS;
+
+    /** v17：详情缓存条目。 */
+    private record CachedDetail(AsmrWorkDetail detail, long loadedAtNanos) {
+    }
 
     /** 生产路径：配置 + 宿主播放端口。 */
     public AsmrService(Settings settings, PlaybackLauncher launcher) {
@@ -385,11 +418,77 @@ public final class AsmrService implements AutoCloseable {
             throw new IOException("作品 ID 无效。");
         }
         try {
-            return api().detail(workId);
+            AsmrWorkDetail fresh = api().detail(workId);
+            // v17：成功拉取后写入短期缓存，歌词回调优先复用，弱网/瞬断时也能出歌词。
+            if (fresh != null) {
+                cacheDetail(fresh);
+            }
+            return fresh;
         } catch (IOException failure) {
             throw AsmrErrors.asIOException("加载作品详情", failure);
         } catch (Throwable failure) {
             throw AsmrErrors.asIOException("加载作品详情", failure);
+        }
+    }
+
+    /**
+     * v17：读取作品详情短期缓存（<b>不触发网络</b>）。
+     *
+     * <p>缓存由 {@link #detail(long)} 成功返回、以及播放路径 {@link #cacheDetail(AsmrWorkDetail)}
+     * 预热写入；LRU 8 个作品 / 10 分钟过期。过期或未命中返回 {@code null}，调用方可回退到
+     * {@link #detail(long)}。线程安全。</p>
+     *
+     * @param workId 作品 ID
+     * @return 缓存的详情；未命中 / 过期 / 非法 ID 返回 {@code null}
+     */
+    public AsmrWorkDetail cachedDetail(long workId) {
+        if (workId <= 0) {
+            return null;
+        }
+        long now = System.nanoTime();
+        synchronized (detailCacheLock) {
+            CachedDetail cached = detailCache.get(workId);
+            if (cached == null) {
+                return null;
+            }
+            if (now - cached.loadedAtNanos() >= detailCacheTtlNanos) {
+                detailCache.remove(workId);
+                return null;
+            }
+            return cached.detail();
+        }
+    }
+
+    /**
+     * v17：把已经拿到的详情放入短期缓存（播放路径 / 详情页已有数据时预热，避免歌词回调重复请求）。
+     *
+     * <p>v19 防降级：同一作品已有缓存时，如果现有缓存音频数<b>更多</b>（例如完整详情 112 首），
+     * 则保留 existing 并只刷新 TTL，避免 UI 播放单曲时构造的「1 首音频」partial 详情把完整详情
+     * 覆盖掉（会导致歌词回调 `audio unmatched` → 无歌词）。反向（incoming 更多）正常替换。
+     * null / 缺作品 ID 的详情会被忽略；线程安全。</p>
+     *
+     * @param detail 已成功获取的作品详情（可能只是单曲 partial 详情）
+     */
+    public void cacheDetail(AsmrWorkDetail detail) {
+        if (detail == null || detail.work() == null || detail.work().id() <= 0) {
+            return;
+        }
+        long workId = detail.work().id();
+        int incomingAudio = detail.audioFiles().size();
+        long now = System.nanoTime();
+        synchronized (detailCacheLock) {
+            CachedDetail existing = detailCache.get(workId);
+            if (existing != null) {
+                int existingAudio = existing.detail().audioFiles().size();
+                if (existingAudio > incomingAudio) {
+                    // 防降级：保留更完整的旧详情（同时刷新 TTL），避免 partial 详情污染歌词匹配。
+                    detailCache.put(workId, new CachedDetail(existing.detail(), now));
+                    NativeUiLog.log("detail cache keep-larger work=" + workId
+                            + " existing=" + existingAudio + " incoming=" + incomingAudio);
+                    return;
+                }
+            }
+            detailCache.put(workId, new CachedDetail(detail, now));
         }
     }
 
@@ -693,6 +792,9 @@ public final class AsmrService implements AutoCloseable {
             throw new IOException("该作品没有可播放的音频文件。");
         }
 
+        // v17：播放路径已拿到详情，预热歌词 Provider 使用的短期详情缓存。
+        cacheDetail(detail);
+
         boolean coverLoaded = true;
         byte[] cover = null;
         if (work.coverUrl() != null && !work.coverUrl().isBlank()) {
@@ -731,6 +833,11 @@ public final class AsmrService implements AutoCloseable {
             throw new IOException("该作品没有可用的音频地址，可能需要在插件配置中填写登录 Token。");
         }
 
+        // 0.2.7 诊断版：记录提交给宿主的队列身份，便于和 extension 回调里的 MediaItem id 对照。
+        NativeUiLog.log("play: work=" + work.id() + " tracks=" + tracks.size()
+                + " firstId=" + tracks.get(0).key()
+                + " cover=" + (cover == null ? "no" : "yes"));
+
         int index = Math.max(0, Math.min(startIndex, tracks.size() - 1));
         AsmrPlayback port = playback();
         try {
@@ -741,6 +848,7 @@ public final class AsmrService implements AutoCloseable {
                     AsmrErrors.unwrap(failure));
         }
         lastPlayedWorkId = work.id();
+        lastPlayedLocal = false;
 
         StringBuilder message = new StringBuilder();
         message.append("已提交到 Salt 队列：").append(tracks.size()).append(" 首，从第 ")
@@ -876,6 +984,16 @@ public final class AsmrService implements AutoCloseable {
                 // 并发配置应用失败不影响其它设置。
             }
         }
+        // v21：历史浏览上限变化时应用新上限并裁剪（limit=0 时保留已有历史、停止记录）。
+        AsmrHistoryStore historyStore = history;
+        if (historyStore != null) {
+            try {
+                historyStore.limit(historyLimit());
+                historyStore.trim();
+            } catch (Throwable ignored) {
+                // 历史裁剪失败不影响其它设置。
+            }
+        }
         if (injectedApi != null) {
             return;
         }
@@ -887,6 +1005,10 @@ public final class AsmrService implements AutoCloseable {
         closeQuietly(stale);
         synchronized (coverLock) {
             coverCache.clear();
+        }
+        // v17：token/代理/域名变化后旧详情里的媒体地址可能失效，清空详情短期缓存。
+        synchronized (detailCacheLock) {
+            detailCache.clear();
         }
     }
 
@@ -942,6 +1064,9 @@ public final class AsmrService implements AutoCloseable {
         coversInFlight.clear();
         synchronized (coverLock) {
             coverCache.clear();
+        }
+        synchronized (detailCacheLock) {
+            detailCache.clear();
         }
         accountName = "";
     }
@@ -1003,6 +1128,61 @@ public final class AsmrService implements AutoCloseable {
     }
     public long lastPlayedWorkId() {
         return lastPlayedWorkId;
+    }
+
+    /** v21：历史浏览存储（懒创建；首次使用时按配置目录初始化，宿主不可用回退临时目录）。 */
+    public AsmrHistoryStore history() {
+        AsmrHistoryStore current = history;
+        if (current == null) {
+            synchronized (this) {
+                current = history;
+                if (current == null) {
+                    java.nio.file.Path file = null;
+                    try {
+                        if (settings instanceof AsmrConfig config) {
+                            file = config.historyFile();
+                        }
+                    } catch (Throwable ignored) {
+                        file = null;
+                    }
+                    current = new AsmrHistoryStore(file);
+                    try {
+                        current.limit(historyLimit());
+                        // 首次使用时按当前上限裁剪（limit=0 时保留已有历史）。
+                        current.trim();
+                    } catch (Throwable ignored) {
+                        // 上限应用失败时使用 store 默认值。
+                    }
+                    history = current;
+                }
+            }
+        }
+        return current;
+    }
+
+    /** v21：配置的历史浏览保存条数（0=不记录；白名单裁剪，非法回退 20）。 */
+    public int historyLimit() {
+        return AsmrConfig.normalizeHistoryLimit(settings.historyLimit());
+    }
+
+    /** v20：最近一次成功播放是否来自本地（已下载）音频。 */
+    public boolean lastPlayedLocal() {
+        return lastPlayedLocal;
+    }
+
+    /**
+     * v20：记录最近一次本地（已下载）播放的 workId。
+     *
+     * <p>宿主 {@code getCurrentMediaItem()} 不可用/无当前项时，「返回当前播放」用它兜底；
+     * 同时把 {@link #lastPlayedWorkId()} 更新为最新值，避免旧在线作品抢占。</p>
+     */
+    public void recordLocalPlayback(long workId) {
+        if (workId <= 0L) {
+            return;
+        }
+        lastPlayedWorkId = workId;
+        lastPlayedLocal = true;
+        NativeUiLog.log("return-play: record local workId=" + workId);
     }
 
     // ------------------------------------------------------------------

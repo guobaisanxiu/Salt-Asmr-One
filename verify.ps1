@@ -73,6 +73,7 @@ $probes = @(
     @{ Name = 'LyricsConverterContractTest'; Class = 'io.github.saltasmr.test.LyricsConverterContractTest'; Live = $false },
     @{ Name = 'LyricsManualSelectionContractTest'; Class = 'io.github.saltasmr.test.LyricsManualSelectionContractTest'; Live = $false },
     @{ Name = 'LyricsLocalOfflineContractTest'; Class = 'io.github.saltasmr.test.LyricsLocalOfflineContractTest'; Live = $false },
+    @{ Name = 'DetailCacheContractTest'; Class = 'io.github.saltasmr.test.DetailCacheContractTest'; Live = $false },
     @{ Name = 'NativeUiAbiProbe'; Class = 'io.github.saltasmr.test.NativeUiAbiProbe'; Live = $false },
     @{ Name = 'AsmrApiLiveProbe'; Class = 'io.github.saltasmr.test.AsmrApiLiveProbe'; Live = $true },
     @{ Name = 'AsmrLoginLiveProbe'; Class = 'io.github.saltasmr.test.AsmrLoginLiveProbe'; Live = $true },

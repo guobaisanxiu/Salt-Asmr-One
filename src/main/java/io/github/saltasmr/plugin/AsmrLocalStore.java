@@ -48,13 +48,27 @@ public final class AsmrLocalStore {
 
     /** 已下载作品。 */
     public record LocalWork(long workId, String title, String circleName, List<String> tags,
-                            String coverPath, long downloadedAt, Path dir, List<LocalFile> files) {
+                            String coverPath, long downloadedAt, Path dir, List<LocalFile> files,
+                            String sourceId, String sourceType) {
         public LocalWork {
             title = title == null ? "" : title;
             circleName = circleName == null ? "" : circleName;
             tags = tags == null ? List.of() : List.copyOf(tags);
             coverPath = coverPath == null ? "" : coverPath;
             files = files == null ? List.of() : List.copyOf(files);
+            sourceId = sourceId == null ? "" : sourceId;
+            sourceType = sourceType == null ? "" : sourceType;
+        }
+
+        /** v18：兼容旧调用（无 sourceId/sourceType，读旧 work.json 时回退空串）。 */
+        public LocalWork(long workId, String title, String circleName, List<String> tags,
+                         String coverPath, long downloadedAt, Path dir, List<LocalFile> files) {
+            this(workId, title, circleName, tags, coverPath, downloadedAt, dir, files, "", "");
+        }
+
+        /** v18：DLsite 作品编号（RJ/VJ/BJ 等），缺失为空串。 */
+        public String rj() {
+            return sourceId;
         }
 
         public List<LocalFile> audioFiles() {
@@ -177,7 +191,9 @@ public final class AsmrLocalStore {
             }
             return new LocalWork(workId, title, circle, tags,
                     cover.isBlank() ? "" : dir.resolve(cover).toAbsolutePath().toString(),
-                    downloadedAt, dir.toAbsolutePath(), files);
+                    downloadedAt, dir.toAbsolutePath(), files,
+                    AsmrJson.string(object.get("sourceId")),
+                    AsmrJson.string(object.get("sourceType")));
         } catch (Throwable failure) {
             return null;
         }
@@ -255,6 +271,9 @@ public final class AsmrLocalStore {
         json.append("  \"workId\": ").append(work.id()).append(",\n");
         json.append("  \"title\": ").append(quote(work.title())).append(",\n");
         json.append("  \"circleName\": ").append(quote(work.circleName())).append(",\n");
+        // v18：DLsite 编号/来源类型，供本地详情显示 RJ 与 DLsite 链接。
+        json.append("  \"sourceId\": ").append(quote(work.sourceId())).append(",\n");
+        json.append("  \"sourceType\": ").append(quote(work.sourceType())).append(",\n");
         json.append("  \"tags\": [");
         for (int index = 0; index < work.tags().size(); index++) {
             if (index > 0) {
@@ -374,6 +393,8 @@ public final class AsmrLocalStore {
         json.append("  \"workId\": ").append(work.workId()).append(",\n");
         json.append("  \"title\": ").append(quote(work.title())).append(",\n");
         json.append("  \"circleName\": ").append(quote(work.circleName())).append(",\n");
+        json.append("  \"sourceId\": ").append(quote(work.sourceId())).append(",\n");
+        json.append("  \"sourceType\": ").append(quote(work.sourceType())).append(",\n");
         json.append("  \"tags\": [");
         for (int index = 0; index < work.tags().size(); index++) {
             if (index > 0) {

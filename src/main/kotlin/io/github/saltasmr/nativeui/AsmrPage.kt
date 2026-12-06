@@ -18,6 +18,9 @@
 
 package io.github.saltasmr.nativeui
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -55,12 +58,14 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,8 +95,10 @@ import io.github.saltasmr.asmr.AsmrWorkDetail
 import io.github.saltasmr.lyrics.AsmrLyrics
 import io.github.saltasmr.media.AsmrLocalTrack
 import io.github.saltasmr.plugin.AsmrDownloads
+import io.github.saltasmr.plugin.AsmrHistoryStore
 import io.github.saltasmr.plugin.AsmrLocalStore
 import io.github.saltasmr.plugin.AsmrService
+import io.github.saltasmr.plugin.AsmrSubtitleStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
@@ -104,7 +111,478 @@ private enum class PageTab(val label: String) {
     BROWSE("浏览"),
     FAVORITES("收藏"),
     PLAYLISTS("歌单"),
+    HISTORY("历史浏览"),
     DOWNLOADED("已下载"),
+    SUBTITLES("本地字幕"),
+}
+
+/** v19：上传字幕时可关联的音频（标题用于按文件名匹配，audioKey 用于落盘，playbackKey 用于立即注册）。 */
+private data class SubtitleAudioTarget(
+    val title: String,
+    val audioKey: String,
+    val playbackKey: String,
+)
+
+/** v18/v19：上传字幕的关联目标（作品 + 可关联音频列表；音频缺失时退化为作品级）。 */
+private data class SubtitleTarget(
+    val workId: Long,
+    val sourceId: String,
+    val workTitle: String,
+    val audioTargets: List<SubtitleAudioTarget>,
+    val preferredIndex: Int,
+)
+
+/** v19：去掉扩展名的文件名（用于把字幕文件名匹配到音频标题）。 */
+private fun subtitleFileStem(fileName: String): String {
+    val name = fileName.trim()
+    val dot = name.lastIndexOf('.')
+    if (dot > 0) {
+        return name.substring(0, dot).trim()
+    }
+    return name
+}
+
+/** v19：按文件名（去扩展名）匹配音频标题；匹配不到返回 null（由调用方回退首选/工作级）。 */
+private fun matchSubtitleAudioTarget(
+    targets: List<SubtitleAudioTarget>,
+    stem: String,
+): SubtitleAudioTarget? {
+    if (stem.isBlank()) {
+        return null
+    }
+    var i = 0
+    while (i < targets.size) {
+        val target = targets[i]
+        if (target.title.trim().equals(stem, ignoreCase = true)) {
+            return target
+        }
+        if (subtitleFileStem(target.title).equals(stem, ignoreCase = true)) {
+            return target
+        }
+        i++
+    }
+    return null
+}
+
+/** v19：本地播放封面最大读取字节数（8MB）。 */
+private const val MAX_LOCAL_COVER_BYTES = 8L * 1024L * 1024L
+
+/** v19：读取本地作品封面字节（≤8MB；失败/缺失返回 null），带进程内缓存避免每次读盘。 */
+private fun readLocalCoverBytes(
+    coverPath: String?,
+    cache: HashMap<String, ByteArray?>,
+): ByteArray? {
+    if (coverPath == null || coverPath.isBlank()) {
+        return null
+    }
+    if (cache.containsKey(coverPath)) {
+        return cache[coverPath]
+    }
+    var bytes: ByteArray? = null
+    try {
+        val path = java.nio.file.Path.of(coverPath)
+        if (java.nio.file.Files.isRegularFile(path)) {
+            val size = java.nio.file.Files.size(path)
+            if (size > 0L && size <= MAX_LOCAL_COVER_BYTES) {
+                bytes = java.nio.file.Files.readAllBytes(path)
+            }
+        }
+    } catch (_: Throwable) {
+        bytes = null
+    }
+    cache[coverPath] = bytes
+    return bytes
+}
+
+/** v19：本地字幕一级列表的作品分组（workId + RJ/标题 + 字幕数 + 最近更新时间）。 */
+private data class SubtitleWorkGroup(
+    val workId: Long,
+    val sourceId: String,
+    val workTitle: String,
+    val count: Int,
+    val latestUploadedAt: Long,
+)
+
+/** v19：按作品分组本地字幕（显式循环，按最近更新时间倒序）。 */
+private fun subtitleWorkGroups(
+    entries: List<AsmrSubtitleStore.LocalSubtitle>,
+): List<SubtitleWorkGroup> {
+    val map = LinkedHashMap<Long, SubtitleWorkGroup>()
+    var i = 0
+    while (i < entries.size) {
+        val entry = entries[i]
+        i++
+        val workId = entry.workId()
+        val existing = map[workId]
+        if (existing == null) {
+            map[workId] = SubtitleWorkGroup(
+                workId,
+                entry.sourceId(),
+                entry.workTitle(),
+                1,
+                entry.uploadedAt(),
+            )
+        } else {
+            val latest = if (entry.uploadedAt() > existing.latestUploadedAt) {
+                entry.uploadedAt()
+            } else {
+                existing.latestUploadedAt
+            }
+            map[workId] = SubtitleWorkGroup(
+                workId,
+                existing.sourceId,
+                existing.workTitle,
+                existing.count + 1,
+                latest,
+            )
+        }
+    }
+    val list = ArrayList<SubtitleWorkGroup>(map.values)
+    var sortIndex = 1
+    while (sortIndex < list.size) {
+        val current = list[sortIndex]
+        var j = sortIndex - 1
+        while (j >= 0 && list[j].latestUploadedAt < current.latestUploadedAt) {
+            list[j + 1] = list[j]
+            j--
+        }
+        list[j + 1] = current
+        sortIndex++
+    }
+    return list
+}
+
+/** v19：作品分组显示名（优先 RJ + 标题）。 */
+private fun subtitleGroupLabel(group: SubtitleWorkGroup): String {
+    if (group.sourceId.isNotBlank() && group.workTitle.isNotBlank()) {
+        return group.sourceId + " · " + group.workTitle
+    }
+    if (group.sourceId.isNotBlank()) {
+        return group.sourceId
+    }
+    if (group.workTitle.isNotBlank()) {
+        return group.workTitle
+    }
+    return "作品 " + group.workId
+}
+
+/** v19：按 workId 找作品分组。 */
+private fun findSubtitleGroup(
+    groups: List<SubtitleWorkGroup>,
+    workId: Long,
+): SubtitleWorkGroup? {
+    var i = 0
+    while (i < groups.size) {
+        if (groups[i].workId == workId) {
+            return groups[i]
+        }
+        i++
+    }
+    return null
+}
+
+/** v19：按 workId 过滤字幕条目（保持原顺序）。 */
+private fun subtitlesOfWork(
+    entries: List<AsmrSubtitleStore.LocalSubtitle>,
+    workId: Long,
+): List<AsmrSubtitleStore.LocalSubtitle> {
+    val result = ArrayList<AsmrSubtitleStore.LocalSubtitle>()
+    var i = 0
+    while (i < entries.size) {
+        if (entries[i].workId() == workId) {
+            result.add(entries[i])
+        }
+        i++
+    }
+    return result
+}
+
+/** v19：按 workId 找已下载作品（用于「查看作品」优先本地详情）。 */
+private fun findLocalWorkById(
+    works: List<AsmrLocalStore.LocalWork>,
+    workId: Long,
+): AsmrLocalStore.LocalWork? {
+    var i = 0
+    while (i < works.size) {
+        if (works[i].workId() == workId) {
+            return works[i]
+        }
+        i++
+    }
+    return null
+}
+
+/** v18：DLsite 作品页地址（sourceId 原样使用，如 RJ01683351）。 */
+private fun dlsiteUrl(sourceId: String): String? {
+    val rj = sourceId.trim()
+    if (rj.isEmpty()) {
+        return null
+    }
+    return "https://www.dlsite.com/maniax/work/=/product_id/" + rj + ".html"
+}
+
+/** v18：已下载作品的本地目录树节点（按 work.json 的 folder 层级构建）。 */
+private class LocalTreeNode(val name: String, val folder: String) {
+    val files = mutableListOf<AsmrLocalStore.LocalFile>()
+    val children = LinkedHashMap<String, LocalTreeNode>()
+}
+
+private data class LocalTreeRow(
+    val depth: Int,
+    val folderNode: LocalTreeNode?,
+    val file: AsmrLocalStore.LocalFile?,
+)
+
+/**
+ * v18：已下载作品的本地目录树。
+ *
+ * 注意：这里刻意不用 `getOrPut { ... }` / `filter { ... }` 等内联 lambda，
+ * 也不用 for 循环捕获可变局部变量——K2 + Compose 编译器插件后端在
+ * 处理这类「循环内内联 lambda + 捕获 var」时曾出现代码生成崩溃
+ * （Couldn't inline method call / FOR_LOOP_INNER_WHILE）。因此全部用
+ * 显式 HashMap 查找 + while 循环实现，保持行为不变。
+ */
+private fun buildLocalTree(files: List<AsmrLocalStore.LocalFile>): LocalTreeNode {
+    val root = LocalTreeNode("", "")
+    var fileIndex = 0
+    while (fileIndex < files.size) {
+        val file = files[fileIndex]
+        fileIndex++
+        var node = root
+        val rawFolder = file.folder()
+        val folder = if (rawFolder == null) "" else rawFolder.trim('/')
+        var path = ""
+        if (folder.isNotEmpty()) {
+            val pieces = folder.split('/')
+            var pieceIndex = 0
+            while (pieceIndex < pieces.size) {
+                val rawPart = pieces[pieceIndex]
+                pieceIndex++
+                if (rawPart.isBlank()) {
+                    continue
+                }
+                path = if (path.isEmpty()) rawPart else path + "/" + rawPart
+                val existing = node.children[path]
+                val child: LocalTreeNode
+                if (existing != null) {
+                    child = existing
+                } else {
+                    child = LocalTreeNode(rawPart, path)
+                    node.children[path] = child
+                }
+                node = child
+            }
+        }
+        node.files.add(file)
+    }
+    return root
+}
+
+/** v18：目录节点的子节点按名称排序（手写插入排序，避免内联 sortedBy）。 */
+private fun sortedLocalChildren(node: LocalTreeNode): List<LocalTreeNode> {
+    val values = ArrayList<LocalTreeNode>(node.children.size)
+    val iterator = node.children.values.iterator()
+    while (iterator.hasNext()) {
+        values.add(iterator.next())
+    }
+    var i = 1
+    while (i < values.size) {
+        val current = values[i]
+        var j = i - 1
+        while (j >= 0 && values[j].name.compareTo(current.name) > 0) {
+            values[j + 1] = values[j]
+            j--
+        }
+        values[j + 1] = current
+        i++
+    }
+    return values
+}
+
+/** v18：目录节点下的文件总数（手写递归计数，避免内联 sumOf）。 */
+private fun countLocalFiles(node: LocalTreeNode): Int {
+    var total = node.files.size
+    val children = sortedLocalChildren(node)
+    var i = 0
+    while (i < children.size) {
+        total += countLocalFiles(children[i])
+        i++
+    }
+    return total
+}
+
+/** v18：本地图片按 folder 分组（显式循环，避免内联 filter/groupBy）。 */
+private fun buildImageGroups(
+    files: List<AsmrLocalStore.LocalFile>,
+): Map<String, List<AsmrLocalStore.LocalFile>> {
+    val groups = LinkedHashMap<String, MutableList<AsmrLocalStore.LocalFile>>()
+    var i = 0
+    while (i < files.size) {
+        val file = files[i]
+        i++
+        if (file.type() != "image") {
+            continue
+        }
+        val folder = file.folder() ?: ""
+        val bucket = groups[folder]
+        if (bucket == null) {
+            val created = ArrayList<AsmrLocalStore.LocalFile>()
+            created.add(file)
+            groups[folder] = created
+        } else {
+            bucket.add(file)
+        }
+    }
+    return groups
+}
+
+private fun flattenLocalTree(
+    node: LocalTreeNode,
+    expanded: Map<String, Boolean>,
+    defaultExpanded: Boolean,
+    depth: Int,
+    out: MutableList<LocalTreeRow>,
+) {
+    val children = sortedLocalChildren(node)
+    var childIndex = 0
+    while (childIndex < children.size) {
+        val child = children[childIndex]
+        childIndex++
+        out.add(LocalTreeRow(depth, child, null))
+        val open = expanded[child.folder] ?: defaultExpanded
+        if (open) {
+            flattenLocalTree(child, expanded, defaultExpanded, depth + 1, out)
+        }
+    }
+    var fileIndex = 0
+    while (fileIndex < node.files.size) {
+        out.add(LocalTreeRow(depth, null, node.files[fileIndex]))
+        fileIndex++
+    }
+}
+
+/** v18：上传字幕 `audioKey`：优先音频 hash，其次标题（与 AsmrSubtitleStore 保持一致）。 */
+private fun subtitleAudioKey(hash: String, title: String): String =
+    AsmrSubtitleStore.audioKey(hash, title)
+
+/** v18：播放前注册已上传的在线字幕（媒体键 = saltasmr:asmr:<workId>:<fileId>）。 */
+private fun registerUploadedOnlineSubtitles(base: java.nio.file.Path?, detail: AsmrWorkDetail?) {
+    val work = detail?.work() ?: return
+    if (base == null || work.id() <= 0L) {
+        return
+    }
+    try {
+        val keysByAudio = LinkedHashMap<String, MutableList<String>>()
+        val allKeys = ArrayList<String>()
+        val audioFiles = detail.audioFiles()
+        var index = 0
+        while (index < audioFiles.size) {
+            val audio = audioFiles[index]
+            index++
+            val key = "saltasmr:asmr:${work.id()}:${audio.id()}"
+            allKeys.add(key)
+            val audioKey = subtitleAudioKey(audio.hash(), audio.title())
+            val existingBucket = keysByAudio[audioKey]
+            if (existingBucket == null) {
+                val created = ArrayList<String>()
+                created.add(key)
+                keysByAudio[audioKey] = created
+            } else {
+                existingBucket.add(key)
+            }
+        }
+        AsmrSubtitleStore.registerForWork(base, work.id(), keysByAudio, allKeys)
+    } catch (_: Throwable) {
+        // 字幕注册失败不影响播放。
+    }
+}
+
+/** v18：播放前注册已上传的本地字幕（媒体键 = saltasmr:local:<workId>:<index>）。 */
+private fun registerUploadedLocalSubtitles(base: java.nio.file.Path?, work: AsmrLocalStore.LocalWork) {
+    if (base == null || work.workId() <= 0L) {
+        return
+    }
+    try {
+        val keysByAudio = LinkedHashMap<String, MutableList<String>>()
+        val allKeys = ArrayList<String>()
+        val audioFiles = work.audioFiles()
+        var index = 0
+        while (index < audioFiles.size) {
+            val file = audioFiles[index]
+            val key = "saltasmr:local:" + work.workId() + ":" + index
+            index++
+            allKeys.add(key)
+            val audioKey = subtitleAudioKey(file.hash(), file.title())
+            val existingBucket = keysByAudio[audioKey]
+            if (existingBucket == null) {
+                val created = ArrayList<String>()
+                created.add(key)
+                keysByAudio[audioKey] = created
+            } else {
+                existingBucket.add(key)
+            }
+        }
+        AsmrSubtitleStore.registerForWork(base, work.workId(), keysByAudio, allKeys)
+    } catch (_: Throwable) {
+        // 字幕注册失败不影响播放。
+    }
+}
+
+/** v18：已下载作品 id 集合（显式循环，避免内联 map/toSet）。 */
+private fun localWorkIdSet(works: List<AsmrLocalStore.LocalWork>): Set<Long> {
+    val ids = HashSet<Long>()
+    var i = 0
+    while (i < works.size) {
+        ids.add(works[i].workId())
+        i++
+    }
+    return ids
+}
+
+/** v18：下载任务合并键（同作品按 workId，匿名任务按标题）。 */
+private fun downloadMergeKey(task: AsmrDownloads.Task): String =
+    if (task.workId() > 0L) "w:${task.workId()}" else "l:${task.label()}"
+
+/** v18：本地字幕列表的时间显示。 */
+private fun formatUploadTime(millis: Long): String {
+    if (millis <= 0L) {
+        return "时间未知"
+    }
+    return try {
+        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT)
+            .format(java.util.Date(millis))
+    } catch (_: Throwable) {
+        "时间未知"
+    }
+}
+
+/** v21：历史浏览的相对时间（刚刚 / N 分钟前 / N 小时前 / N 天前 / 具体时间）。 */
+private fun historyRelativeTime(millis: Long): String {
+    if (millis <= 0L) {
+        return "时间未知"
+    }
+    val diff = System.currentTimeMillis() - millis
+    if (diff < 60_000L) {
+        return "刚刚"
+    }
+    if (diff < 3_600_000L) {
+        return (diff / 60_000L).toString() + " 分钟前"
+    }
+    if (diff < 86_400_000L) {
+        return (diff / 3_600_000L).toString() + " 小时前"
+    }
+    if (diff < 30L * 86_400_000L) {
+        return (diff / 86_400_000L).toString() + " 天前"
+    }
+    return formatUploadTime(millis)
+}
+
+/** v21：历史条目来源标记（在线 / 已下载 / 本地已删除）。 */
+private fun historySourceBadge(entry: AsmrHistoryStore.Entry, localExists: Boolean): String {
+    if (!entry.local()) {
+        return "在线"
+    }
+    return if (localExists) "已下载" else "本地已删除"
 }
 
 /** 搜索排序（与 task-9 SearchFilter.order 白名单一致）。 */
@@ -192,11 +670,110 @@ internal fun AsmrPage(ui: NativeUi) {
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
     var previewEntries by remember { mutableStateOf<List<AsmrService.FileEntry>>(emptyList()) }
+    var previewLocalFiles by remember {
+        mutableStateOf<List<AsmrLocalStore.LocalFile>>(emptyList())
+    }
     var previewIndex by remember { mutableStateOf(0) }
     var pendingDeleteFile by remember {
         mutableStateOf<Pair<AsmrLocalStore.LocalWork, AsmrLocalStore.LocalFile>?>(null)
     }
     var pendingDeleteBusy by remember { mutableStateOf(false) }
+    // v18：本地字幕（上传/列表/重命名）。
+    var subtitles by remember {
+        mutableStateOf<List<AsmrSubtitleStore.LocalSubtitle>>(emptyList())
+    }
+    var subtitlesLoading by remember { mutableStateOf(false) }
+    var subtitlesRefresh by remember { mutableStateOf(0) }
+    var pendingRenameSubtitle by remember {
+        mutableStateOf<AsmrSubtitleStore.LocalSubtitle?>(null)
+    }
+    var renameSubtitleText by remember { mutableStateOf("") }
+    var renameSubtitleError by remember { mutableStateOf<String?>(null) }
+    var renameSubtitleBusy by remember { mutableStateOf(false) }
+    // v19：本地字幕一级按作品分组 + 二级当前作品；本地播放封面字节缓存。
+    var subtitleGroupWorkId by remember { mutableStateOf(0L) }
+    val subtitleGroups = subtitleWorkGroups(subtitles)
+    val localCoverCache = remember { HashMap<String, ByteArray?>() }
+    // v21：历史浏览（limit=0 表示配置为「不记录」）。
+    var historyEntries by remember {
+        mutableStateOf<List<AsmrHistoryStore.Entry>>(emptyList())
+    }
+    var historyLoading by remember { mutableStateOf(false) }
+    var historyRefresh by remember { mutableStateOf(0) }
+    var historyLimit by remember { mutableStateOf(20) }
+    var historyClearPending by remember { mutableStateOf(false) }
+    var historyClearBusy by remember { mutableStateOf(false) }
+
+    /** v21：记录在线详情浏览（仅「进入详情」时写；limit=0 时 store 忽略）。 */
+    fun recordHistoryOnline(loaded: AsmrWorkDetail?) {
+        val work = loaded?.work() ?: return
+        if (work.id() <= 0L) {
+            return
+        }
+        scope.launch {
+            try {
+                val limitNow = withContext(Dispatchers.IO) {
+                    try {
+                        state.historyLimit()
+                    } catch (_: Throwable) {
+                        20
+                    }
+                }
+                withContext(Dispatchers.IO) {
+                    state.recordHistory(
+                        work.id(),
+                        work.sourceId(),
+                        work.title(),
+                        work.circleName(),
+                        work.coverUrl(),
+                        "",
+                        false,
+                    )
+                }
+                historyLimit = limitNow
+                historyRefresh += 1
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // 历史记录失败不影响详情展示。
+            }
+        }
+    }
+
+    /** v21：记录本地详情浏览（local=true，带本地封面路径）。 */
+    fun recordHistoryLocal(work: AsmrLocalStore.LocalWork) {
+        if (work.workId() <= 0L) {
+            return
+        }
+        scope.launch {
+            try {
+                val limitNow = withContext(Dispatchers.IO) {
+                    try {
+                        state.historyLimit()
+                    } catch (_: Throwable) {
+                        20
+                    }
+                }
+                withContext(Dispatchers.IO) {
+                    state.recordHistory(
+                        work.workId(),
+                        work.sourceId(),
+                        work.title(),
+                        work.circleName(),
+                        "",
+                        work.coverPath(),
+                        true,
+                    )
+                }
+                historyLimit = limitNow
+                historyRefresh += 1
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // 历史记录失败不影响详情展示。
+            }
+        }
+    }
     // v16：下载进度只挂在 AsmrDownloads.Manager 上（旧的单 Job downloadJob 轮询已移除）。
     var downloadTick by remember { mutableStateOf(0) }
     var downloadWake by remember { mutableStateOf(0) }
@@ -236,6 +813,12 @@ internal fun AsmrPage(ui: NativeUi) {
         while (true) {
             account = state.accountName()
             domainText = state.domainState()
+            // v21：历史浏览上限变化（配置页修改）时刷新页面（limit=0 显示「已关闭」）。
+            val limitNow = state.historyLimit()
+            if (limitNow != historyLimit) {
+                historyLimit = limitNow
+                historyRefresh += 1
+            }
             // v5：标题栏“回到当前播放作品”的请求可能在页面已组合后到达，轮询消费。
             val requested = state.consumeRequestedWork()
             if (requested > 0L) {
@@ -300,9 +883,9 @@ internal fun AsmrPage(ui: NativeUi) {
             scopeLoading = false
         }
     }
-    // v16：下载任务刷新只挂在 Manager 上（旧的 downloadJob 轮询已删除）：
-    //  - manager.activeCount() + manager.queuedCount() > 0 时每 400ms 递增 downloadTick 触发重组；
-    //  - 为 0 时空闲停止（不轮询、不耗电）；
+    // v16/v19：下载任务刷新只挂在 Manager 上（旧的 downloadJob 轮询已删除）：
+    //  - 有任务时每 200ms 递增 downloadTick 触发重组（配合 250ms 线性进度动画）；
+    //  - 无任务时降到 1500ms 空闲轮询（保持面板随时能感知新任务）；
     //  - 提交/取消/清除任务时 downloadWake += 1 重新启动循环，新任务立刻出现；
     //  - 已完成任务数变化时顺带刷新「已下载」列表（刚下载完的作品及时出现）。
     LaunchedEffect(downloadWake) {
@@ -321,15 +904,19 @@ internal fun AsmrPage(ui: NativeUi) {
             }
             val busy = manager != null && (manager.activeCount() + manager.queuedCount()) > 0
             downloadTick += 1
-            if (!busy) {
-                break
-            }
-            delay(400)
+            delay(if (busy) 200 else 1500)
         }
     }
     // v6：「已下载」Tab 扫描本地 work.json 索引（完全离线，不访问 AsmrApi）。
+    // v18：「本地字幕」Tab 也需要本地作品集合，用于标记「作品已删除」。
+    // v21：「历史浏览」Tab 需要本地作品集合判断「已下载仍存在」。
     LaunchedEffect(tab, localRefresh, account) {
-        if (tab != PageTab.DOWNLOADED) return@LaunchedEffect
+        if (tab != PageTab.DOWNLOADED
+            && tab != PageTab.SUBTITLES
+            && tab != PageTab.HISTORY
+        ) {
+            return@LaunchedEffect
+        }
         localWorksLoading = true
         try {
             val base = AsmrDownloads.parseDirectory(state.downloadDir())
@@ -341,6 +928,78 @@ internal fun AsmrPage(ui: NativeUi) {
         } finally {
             localWorksLoading = false
         }
+    }
+
+    // v18：本地字幕索引（<存储目录>/subtitles/index.json）。
+    LaunchedEffect(tab, subtitlesRefresh, account) {
+        if (tab != PageTab.SUBTITLES) return@LaunchedEffect
+        subtitlesLoading = true
+        try {
+            val base = AsmrDownloads.parseDirectory(state.downloadDir())
+            subtitles = if (base == null) {
+                emptyList()
+            } else {
+                withContext(Dispatchers.IO) { AsmrSubtitleStore.list(base) }
+            }
+        } finally {
+            subtitlesLoading = false
+        }
+    }
+
+    // v19：本地字幕二级作品失效（删除/刷新后）自动回到一级；离开 Tab 重置。
+    LaunchedEffect(tab, subtitleGroups) {
+        if (tab != PageTab.SUBTITLES) {
+            subtitleGroupWorkId = 0L
+        } else if (
+            subtitleGroupWorkId > 0L &&
+            findSubtitleGroup(subtitleGroups, subtitleGroupWorkId) == null
+        ) {
+            subtitleGroupWorkId = 0L
+        }
+    }
+
+    // v19：进入「已下载」时立即触发一次快照刷新，避免首帧显示旧进度。
+    LaunchedEffect(tab) {
+        if (tab == PageTab.DOWNLOADED) {
+            downloadTick += 1
+            downloadWake += 1
+        }
+    }
+
+    // v21：历史浏览列表加载（进入 Tab / 记录变化 / 配置变化时刷新）。
+    LaunchedEffect(tab, historyRefresh) {
+        historyLimit = withContext(Dispatchers.IO) {
+            try {
+                state.historyLimit()
+            } catch (_: Throwable) {
+                20
+            }
+        }
+        if (tab != PageTab.HISTORY) {
+            return@LaunchedEffect
+        }
+        historyLoading = true
+        try {
+            historyEntries = withContext(Dispatchers.IO) {
+                try {
+                    state.historyEntries()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            }
+        } finally {
+            historyLoading = false
+        }
+    }
+
+    // v21：进入在线详情/本地详情时记录历史（只有真正进入详情才记录）。
+    LaunchedEffect(detail?.work()?.id()) {
+        val loaded = detail ?: return@LaunchedEffect
+        recordHistoryOnline(loaded)
+    }
+    LaunchedEffect(localSelected?.workId()) {
+        val work = localSelected ?: return@LaunchedEffect
+        recordHistoryLocal(work)
     }
 
     // v9：当前详情已下载文件集合 + 全库已下载作品 id（卡片/文件行/下载全部按钮）。
@@ -494,7 +1153,7 @@ internal fun AsmrPage(ui: NativeUi) {
                     launchDownload(files, configured)
                 } else {
                     scope.launch {
-                        status = "请选择下载目录…"
+                        status = "请选择存储目录…"
                         try {
                             val chosen = withContext(Dispatchers.IO) {
                                 AsmrDownloads.chooseDirectory("")
@@ -509,8 +1168,8 @@ internal fun AsmrPage(ui: NativeUi) {
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Throwable) {
-                            status = "选择下载目录失败：" + state.describe(failure)
-                            ui.toast("选择下载目录失败：" + state.describe(failure), true)
+                            status = "选择存储目录失败：" + state.describe(failure)
+                            ui.toast("选择存储目录失败：" + state.describe(failure), true)
                         }
                     }
                 }
@@ -679,6 +1338,7 @@ internal fun AsmrPage(ui: NativeUi) {
     fun loadPreview(entries: List<AsmrService.FileEntry>, index: Int) {
         val safeIndex = index.coerceIn(0, (entries.size - 1).coerceAtLeast(0))
         previewEntries = entries
+        previewLocalFiles = emptyList()
         previewIndex = safeIndex
         val file = entries.getOrNull(safeIndex)
         if (file == null) {
@@ -744,8 +1404,19 @@ internal fun AsmrPage(ui: NativeUi) {
         }
     }
 
-    /** v6：本地图片 → 读本地文件直接预览（不联网）。 */
-    val previewLocalImage: (AsmrLocalStore.LocalFile) -> Unit = { file ->
+    /**
+     * v6/v18：本地图片预览。传入「同一 folder 内的图片列表 + 下标」，
+     * 预览遮罩内可用左右方向键 / 滚轮切换（列表为空时退化为单张）。
+     */
+    fun loadLocalPreview(files: List<AsmrLocalStore.LocalFile>, index: Int) {
+        if (files.isEmpty()) {
+            return
+        }
+        val safeIndex = index.coerceIn(0, files.size - 1)
+        val file = files[safeIndex]
+        previewLocalFiles = files
+        previewEntries = emptyList()
+        previewIndex = safeIndex
         previewTitle = file.title()
         previewBytes = null
         previewLoading = true
@@ -764,6 +1435,342 @@ internal fun AsmrPage(ui: NativeUi) {
         }
     }
 
+    /** v18：本地封面大图预览（复用图片预览遮罩）。 */
+    val previewLocalCover: (AsmrLocalStore.LocalWork) -> Unit = { work ->
+        previewLocalFiles = emptyList()
+        previewEntries = emptyList()
+        previewIndex = 0
+        previewTitle = work.title() + " · 封面"
+        previewBytes = null
+        previewLoading = true
+        scope.launch {
+            try {
+                previewBytes = withContext(Dispatchers.IO) { AsmrLocalStore.readCover(work) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                status = "读取本地封面失败：" + state.describe(failure)
+            } finally {
+                previewLoading = false
+            }
+        }
+    }
+
+    /** v18：图片预览翻页（本地同 folder / 在线同一目录两种来源）。 */
+    fun previewNavigate(index: Int) {
+        if (previewLocalFiles.isNotEmpty()) {
+            loadLocalPreview(previewLocalFiles, index)
+        } else {
+            loadPreview(previewEntries, index)
+        }
+    }
+
+    val previewLocalImages: (List<AsmrLocalStore.LocalFile>, Int) -> Unit = { files, index ->
+        loadLocalPreview(files, index)
+    }
+
+    val previewLocalImage: (AsmrLocalStore.LocalFile) -> Unit = { file ->
+        loadLocalPreview(listOf(file), 0)
+    }
+
+    /** v18：在资源管理器定位本地文件/目录。 */
+    val revealLocalPath: (String) -> Unit = { path ->
+        if (path.isBlank()) {
+            ui.toast("没有可定位的本地路径", true)
+        } else {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        AsmrDownloads.revealInExplorer(java.nio.file.Path.of(path))
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                status = if (ok) "已在资源管理器定位：$path" else "无法打开资源管理器"
+                if (!ok) ui.toast("无法打开资源管理器", true)
+            }
+        }
+    }
+
+    /** v18：本地作品 → 拉取在线详情并进入线上详情（失败 toast）。 */
+    val openLocalWorkOnline: (AsmrLocalStore.LocalWork) -> Unit = { work ->
+        scope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) { state.detail(work.workId()) }
+                tab = PageTab.BROWSE
+                localSelected = null
+                selected = loaded.work()
+                detail = loaded
+                detailError = null
+                detailLoading = false
+                audioIndex = 0
+                detailTopSignal += 1
+                status = "已打开线上详情：${loaded.work().title()}"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                val message = "查看线上详情失败：" + state.describe(failure)
+                status = message
+                ui.toast(message, true)
+            }
+        }
+    }
+
+    /**
+     * v19：批量上传本地字幕（在线/本地详情共用）。
+     *
+     * 流程：JFileChooser 多选（.vtt/.lrc/.txt）→ 逐个按文件名（去扩展名）匹配音频
+     * （匹配不到回退当前音频/首音频，再不行按作品级）→ toLrc（失败用原文）→
+     * 存到存储目录 → 用对应稳定 key 立即注册；最后 toast「已上传 N 个字幕，失败 M 个」。
+     */
+    val uploadSubtitle: (SubtitleTarget) -> Unit = { target ->
+        scope.launch {
+            try {
+                status = "请选择字幕文件（可多选：.vtt / .lrc / .txt）…"
+                val chosen = withContext(Dispatchers.IO) {
+                    AsmrDownloads.chooseSubtitleFiles(state.downloadDir())
+                }
+                if (chosen.isEmpty()) {
+                    status = "已取消上传字幕"
+                } else {
+                    val outcome = withContext(Dispatchers.IO) {
+                        val base = AsmrDownloads.parseDirectory(state.downloadDir())
+                            ?: throw java.io.IOException("请先在配置页填写存储目录（download.dir）")
+                        var uploaded = 0
+                        var failed = 0
+                        var fileIndex = 0
+                        while (fileIndex < chosen.size) {
+                            val path = chosen[fileIndex]
+                            fileIndex++
+                            try {
+                                val bytes = java.nio.file.Files.readAllBytes(path)
+                                val raw = AsmrLyrics.decodeText(bytes)
+                                val lrc = AsmrLyrics.toLrc(raw) ?: raw
+                                if (lrc.isBlank()) {
+                                    throw java.io.IOException("无法识别的字幕内容")
+                                }
+                                val fileName = path.fileName
+                                val stem = if (fileName == null) {
+                                    ""
+                                } else {
+                                    subtitleFileStem(fileName.toString())
+                                }
+                                val matched = matchSubtitleAudioTarget(target.audioTargets, stem)
+                                val audio = if (matched != null) {
+                                    matched
+                                } else {
+                                    target.audioTargets.getOrNull(target.preferredIndex)
+                                }
+                                val audioKey = if (audio == null) {
+                                    AsmrSubtitleStore.WORK_LEVEL_AUDIO
+                                } else {
+                                    audio.audioKey
+                                }
+                                val audioTitle = if (audio == null) "" else audio.title
+                                AsmrSubtitleStore.save(
+                                    base,
+                                    target.workId,
+                                    target.sourceId,
+                                    target.workTitle,
+                                    audioKey,
+                                    audioTitle,
+                                    lrc,
+                                )
+                                if (audio != null && audio.playbackKey.isNotBlank()) {
+                                    AsmrLyrics.registerLocalLyrics(audio.playbackKey, lrc)
+                                }
+                                uploaded++
+                            } catch (_: Throwable) {
+                                failed++
+                            }
+                        }
+                        uploaded to failed
+                    }
+                    subtitlesRefresh += 1
+                    val uploaded = outcome.first
+                    val failed = outcome.second
+                    val message = "已上传 $uploaded 个字幕，失败 $failed 个"
+                    status = message
+                    ui.toast(message, failed > 0)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                val message = "上传字幕失败：" + state.describe(failure)
+                status = message
+                ui.toast(message, true)
+            }
+        }
+    }
+
+    /** v19：本地字幕 → 查看作品（已下载存在时优先本地详情，否则拉在线详情）。 */
+    val openSubtitleWork: (AsmrSubtitleStore.LocalSubtitle) -> Unit = { entry ->
+        val workId = entry.workId()
+        if (workId <= 0L) {
+            ui.toast("这条字幕没有关联作品", true)
+        } else {
+            val local = findLocalWorkById(localWorks, workId)
+            if (local != null) {
+                tab = PageTab.DOWNLOADED
+                localSelected = local
+                localAudioIndex = 0
+                selected = null
+                detail = null
+                detailError = null
+                status = "已打开本地作品：${local.title()}"
+            } else {
+                scope.launch {
+                    try {
+                        val loaded = withContext(Dispatchers.IO) { state.detail(workId) }
+                        tab = PageTab.BROWSE
+                        localSelected = null
+                        selected = loaded.work()
+                        detail = loaded
+                        detailError = null
+                        detailLoading = false
+                        audioIndex = 0
+                        detailTopSignal += 1
+                        status = "已打开线上详情：${loaded.work().title()}"
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        val message = "查看作品失败：" + state.describe(failure)
+                        status = message
+                        ui.toast(message, true)
+                    }
+                }
+            }
+        }
+    }
+
+    /** v21：打开历史浏览条目（本地仍存在→本地详情；否则按 workId 拉在线详情）。 */
+    val openHistoryEntry: (AsmrHistoryStore.Entry) -> Unit = { entry ->
+        val workId = entry.workId()
+        if (workId <= 0L) {
+            ui.toast("作品已不可用", true)
+        } else {
+            val local = if (entry.local()) findLocalWorkById(localWorks, workId) else null
+            if (local != null) {
+                tab = PageTab.DOWNLOADED
+                localSelected = local
+                localAudioIndex = 0
+                selected = null
+                detail = null
+                detailError = null
+                status = "已打开本地作品：${local.title()}"
+            } else {
+                scope.launch {
+                    try {
+                        val loaded = withContext(Dispatchers.IO) { state.detail(workId) }
+                        tab = PageTab.BROWSE
+                        localSelected = null
+                        selected = loaded.work()
+                        detail = loaded
+                        detailError = null
+                        detailLoading = false
+                        audioIndex = 0
+                        detailTopSignal += 1
+                        status = "已打开线上详情：${loaded.work().title()}"
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        ui.toast("作品已不可用", true)
+                        status = "打开历史作品失败：" + state.describe(failure)
+                    }
+                }
+            }
+        }
+    }
+
+    /** v21：删除单条历史浏览记录。 */
+    val removeHistoryEntry: (AsmrHistoryStore.Entry) -> Unit = { entry ->
+        scope.launch {
+            try {
+                val removed = withContext(Dispatchers.IO) {
+                    state.removeHistory(entry.workId(), entry.local())
+                }
+                historyRefresh += 1
+                status = if (removed) "已删除一条浏览记录" else "记录已不存在"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                status = "删除浏览记录失败：" + state.describe(failure)
+            }
+        }
+    }
+
+    /** v21：清空全部历史浏览记录。 */
+    val clearHistory: () -> Unit = {
+        if (historyClearBusy) {
+            ui.toast("正在清空浏览历史…", false)
+        } else {
+            scope.launch {
+                historyClearBusy = true
+                try {
+                    withContext(Dispatchers.IO) { state.clearHistory() }
+                    historyRefresh += 1
+                    historyClearPending = false
+                    status = "已清空浏览历史"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    status = "清空浏览历史失败：" + state.describe(failure)
+                } finally {
+                    historyClearBusy = false
+                }
+            }
+        }
+    }
+
+    /** v18：删除一条本地字幕（本地字幕 Tab）。 */
+    val deleteSubtitle: (AsmrSubtitleStore.LocalSubtitle) -> Unit = { entry ->
+        scope.launch {
+            try {
+                val base = AsmrDownloads.parseDirectory(state.downloadDir())
+                val deleted = withContext(Dispatchers.IO) {
+                    if (base == null) false else AsmrSubtitleStore.delete(base, entry)
+                }
+                subtitlesRefresh += 1
+                status = if (deleted) "已删除字幕：${entry.fileName()}" else "删除字幕失败（目录不可用）"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                status = "删除字幕失败：" + state.describe(failure)
+            }
+        }
+    }
+
+    /** v18：提交字幕重命名。 */
+    val submitRenameSubtitle: () -> Unit = {
+        val target = pendingRenameSubtitle
+        if (target == null) {
+            pendingRenameSubtitle = null
+        } else if (renameSubtitleBusy) {
+            ui.toast("正在重命名…", false)
+        } else {
+            scope.launch {
+                renameSubtitleBusy = true
+                renameSubtitleError = null
+                try {
+                    val base = AsmrDownloads.parseDirectory(state.downloadDir())
+                        ?: throw java.io.IOException("存储目录不可用")
+                    val updated = withContext(Dispatchers.IO) {
+                        AsmrSubtitleStore.rename(base, target, renameSubtitleText)
+                    }
+                    subtitlesRefresh += 1
+                    status = "已重命名字幕：${updated.fileName()}"
+                    pendingRenameSubtitle = null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    renameSubtitleError = state.describe(failure)
+                } finally {
+                    renameSubtitleBusy = false
+                }
+            }
+        }
+    }
+
     /** v6：离线播放已下载作品（本地文件直接入队 + 本地字幕注册）。 */
     val playLocalWork: (AsmrLocalStore.LocalWork, Int) -> Unit = { work, startIndex ->
         val currentService = state.service()
@@ -776,11 +1783,19 @@ internal fun AsmrPage(ui: NativeUi) {
                 status = "正在开始离线播放：${work.title()}…"
                 try {
                     val tracks = withContext(Dispatchers.IO) {
-                        audioFiles.mapIndexed { index, file ->
+                        // v19：本地播放也要封面——读取 work.coverPath()（cover.jpg）字节，
+                        // 作为所有 track 的 coverJpeg 传给宿主（host 用「封面 FLAC」方案显示封面，
+                        // 不再回退读 mp3 标签，顺带避免宿主跳过 onAfterLoadLyrics）。
+                        val coverJpeg = readLocalCoverBytes(work.coverPath(), localCoverCache)
+                        val built = ArrayList<AsmrLocalTrack>()
+                        var index = 0
+                        while (index < audioFiles.size) {
+                            val file = audioFiles[index]
                             val path = java.nio.file.Path.of(file.localPath())
                             // 离线歌词：同目录/同名前缀的本地 .vtt/.lrc → toLrc → registerLocalLyrics
                             try {
-                                findLocalSubtitleText(work, file)?.let { raw ->
+                                val raw = findLocalSubtitleText(work, file)
+                                if (raw != null) {
                                     val lrc = AsmrLyrics.toLrc(raw)
                                     if (lrc != null) {
                                         AsmrLyrics.registerLocalLyrics(
@@ -792,21 +1807,31 @@ internal fun AsmrPage(ui: NativeUi) {
                             } catch (_: Throwable) {
                                 // 歌词失败不影响播放。
                             }
-                            AsmrLocalTrack(
-                                "saltasmr:local:${work.workId()}:$index",
-                                file.title(),
-                                work.circleName(),
-                                work.title(),
-                                work.circleName(),
-                                path,
-                                -1L,
-                                null,
+                            built.add(
+                                AsmrLocalTrack(
+                                    "saltasmr:local:${work.workId()}:$index",
+                                    file.title(),
+                                    work.circleName(),
+                                    work.title(),
+                                    work.circleName(),
+                                    path,
+                                    -1L,
+                                    coverJpeg,
+                                )
                             )
+                            index++
                         }
+                        // v18：已上传字幕最后注册，覆盖目录内自动字幕（本地注册优先）。
+                        registerUploadedLocalSubtitles(
+                            AsmrDownloads.parseDirectory(state.downloadDir()), work,
+                        )
+                        built
                     }
                     withContext(Dispatchers.IO) {
                         currentService.playLocal(tracks, startIndex.coerceIn(0, tracks.size - 1))
                     }
+                    // v20：记录最近本地播放 workId（宿主接口不可用时「返回当前播放」兜底）。
+                    state.recordLocalPlayback(work.workId())
                     status = "已开始离线播放：${work.title()}（${tracks.size} 首）"
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -863,7 +1888,7 @@ internal fun AsmrPage(ui: NativeUi) {
                     val work = pending.first
                     val file = pending.second
                     if (base == null) {
-                        ui.toast("下载目录不可用，无法删除文件", true)
+                        ui.toast("存储目录不可用，无法删除文件", true)
                     } else {
                         val key = AsmrLocalStore.keyOf(file.hash(), file.title(), file.folder())
                         val updated = withContext(Dispatchers.IO) {
@@ -897,7 +1922,7 @@ internal fun AsmrPage(ui: NativeUi) {
         val base = AsmrDownloads.parseDirectory(state.downloadDir())
         when {
             currentService == null -> status = "ASMR.ONE 服务未就绪"
-            base == null -> status = "请先在配置页填写下载目录（download.dir）"
+            base == null -> status = "请先在配置页填写存储目录（download.dir）"
             else -> scope.launch {
                 status = "正在准备重新下载：${work.title()}…"
                 try {
@@ -1134,7 +2159,14 @@ internal fun AsmrPage(ui: NativeUi) {
             status = "正在提交到 Salt 播放队列…"
             scope.launch {
                 try {
-                    status = withContext(Dispatchers.IO) { state.play(target, index) }
+                    val targetDetail = target
+                    status = withContext(Dispatchers.IO) {
+                        // v18：播放前注册该作品已上传的本地字幕（在线播放也能生效）。
+                        registerUploadedOnlineSubtitles(
+                            AsmrDownloads.parseDirectory(state.downloadDir()), targetDetail,
+                        )
+                        state.play(targetDetail, index)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
@@ -1156,7 +2188,12 @@ internal fun AsmrPage(ui: NativeUi) {
                 try {
                     // 只把这一首提交给 Salt：点哪个播哪个。
                     val single = AsmrWorkDetail(work, listOf(file), target.textFiles())
-                    status = withContext(Dispatchers.IO) { state.play(single, 0) }
+                    status = withContext(Dispatchers.IO) {
+                        registerUploadedOnlineSubtitles(
+                            AsmrDownloads.parseDirectory(state.downloadDir()), target,
+                        )
+                        state.play(single, 0)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
@@ -1182,7 +2219,13 @@ internal fun AsmrPage(ui: NativeUi) {
         scope.launch {
             try {
                 val loaded = withContext(Dispatchers.IO) { state.detail(work.id()) }
-                status = withContext(Dispatchers.IO) { state.play(loaded, 0) }
+                status = withContext(Dispatchers.IO) {
+                    // v18：播放前注册该作品已上传的本地字幕。
+                    registerUploadedOnlineSubtitles(
+                        AsmrDownloads.parseDirectory(state.downloadDir()), loaded,
+                    )
+                    state.play(loaded, 0)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -1224,7 +2267,9 @@ internal fun AsmrPage(ui: NativeUi) {
                         PageTab.PLAYLISTS -> {
                             if (selectedPlaylist == null) playlistReload += 1 else playlistWorksReload += 1
                         }
+                        PageTab.HISTORY -> historyRefresh += 1
                         PageTab.DOWNLOADED -> localRefresh += 1
+                        PageTab.SUBTITLES -> subtitlesRefresh += 1
                     }
                 },
             )
@@ -1259,6 +2304,7 @@ internal fun AsmrPage(ui: NativeUi) {
                     selectedPlaylist = null
                     playlistWorks = emptyList()
                     playlistWorksError = null
+                    subtitleGroupWorkId = 0L
                     tab = next
                 },
             )
@@ -1455,6 +2501,47 @@ internal fun AsmrPage(ui: NativeUi) {
                         },
                     )
 
+                    PageTab.SUBTITLES -> {
+                        val group = findSubtitleGroup(subtitleGroups, subtitleGroupWorkId)
+                        SectionHeader(
+                            ui = ui,
+                            palette = palette,
+                            title = if (group == null) {
+                                "本地字幕"
+                            } else {
+                                "本地字幕 · " + subtitleGroupLabel(group)
+                            },
+                            subtitle = when {
+                                subtitlesLoading -> "正在加载…"
+                                subtitles.isEmpty() ->
+                                    "还没有上传字幕：在作品详情（在线/本地）点「上传字幕」"
+                                group == null ->
+                                    "共 ${subtitleGroups.size} 个作品 · ${subtitles.size} 条字幕"
+                                else ->
+                                    "共 ${group.count} 条字幕 · 最近 " +
+                                        formatUploadTime(group.latestUploadedAt)
+                            },
+                            pager = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (group != null) {
+                                        ActionButton(
+                                            ui,
+                                            palette,
+                                            "返回列表",
+                                            onClick = { subtitleGroupWorkId = 0L },
+                                        )
+                                    }
+                                    ActionButton(
+                                        ui,
+                                        palette,
+                                        "刷新",
+                                        onClick = { subtitlesRefresh += 1 },
+                                    )
+                                }
+                            },
+                        )
+                    }
+
                     PageTab.PLAYLISTS -> SectionHeader(
                         ui = ui,
                         palette = palette,
@@ -1528,6 +2615,36 @@ internal fun AsmrPage(ui: NativeUi) {
                             null
                         },
                     )
+
+                    PageTab.HISTORY -> SectionHeader(
+                        ui = ui,
+                        palette = palette,
+                        title = "历史浏览",
+                        subtitle = when {
+                            historyLimit <= 0 ->
+                                "已关闭记录（可在 设置 → 历史浏览记录保存数量 开启）"
+                            historyLoading -> "正在加载…"
+                            historyEntries.isEmpty() -> "还没有浏览记录"
+                            else -> "共 ${historyEntries.size} 条 · 最多保存 $historyLimit 条"
+                        },
+                        pager = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ActionButton(
+                                    ui,
+                                    palette,
+                                    "清空历史",
+                                    enabled = historyEntries.isNotEmpty() && !historyClearBusy,
+                                    onClick = { historyClearPending = true },
+                                )
+                                ActionButton(
+                                    ui,
+                                    palette,
+                                    "刷新",
+                                    onClick = { historyRefresh += 1 },
+                                )
+                            }
+                        },
+                    )
                 }
             }
             Box(
@@ -1575,6 +2692,7 @@ internal fun AsmrPage(ui: NativeUi) {
                         onPreviewCover = { coverWork -> previewCover(coverWork) },
                         onOpenCircle = openCircle,
                         onOpenVa = openVa,
+                        onUploadSubtitle = uploadSubtitle,
                         detailTopSignal = detailTopSignal,
                     )
 
@@ -1583,15 +2701,24 @@ internal fun AsmrPage(ui: NativeUi) {
                         palette = palette,
                         work = localSelected!!,
                         playing = localPlaying,
+                        audioIndex = localAudioIndex,
                         onBack = { localSelected = null },
                         onPlayAll = { work -> playLocalWork(work, 0) },
+                        onPlayFile = { work, index ->
+                            localAudioIndex = index
+                            playLocalWork(work, index)
+                        },
                         onDelete = { work -> deleteLocalWork(work) },
                         onRedownload = { work -> redownloadLocalWork(work) },
                         onDeleteFile = { file ->
                             val current = localSelected
                             if (current != null) pendingDeleteFile = current to file
                         },
-                        onPreviewImage = previewLocalImage,
+                        onPreviewCover = previewLocalCover,
+                        onPreviewImages = previewLocalImages,
+                        onUploadSubtitle = uploadSubtitle,
+                        onOpenOnline = openLocalWorkOnline,
+                        onReveal = { work -> revealLocalPath(work.dir()?.toString().orEmpty()) },
                         onStatus = { message -> status = message },
                     )
 
@@ -1696,6 +2823,39 @@ internal fun AsmrPage(ui: NativeUi) {
                         onClearFinished = {
                             state.service()?.downloadManager()?.clearFinished()
                             downloadWake += 1
+                        },
+                    )
+
+                    // v21：历史浏览（关闭记录时只显示提示；已有历史保留，可清空）。
+                    tab == PageTab.HISTORY -> HistoryContent(
+                        ui = ui,
+                        palette = palette,
+                        columns = columns,
+                        entries = historyEntries,
+                        loading = historyLoading,
+                        limit = historyLimit,
+                        localWorkIds = localWorkIdSet(localWorks),
+                        onOpen = { entry -> openHistoryEntry(entry) },
+                        onRemove = { entry -> removeHistoryEntry(entry) },
+                    )
+
+                    // v18/v19：本地字幕板块（一级按作品分组 → 二级字幕列表；定位/查看作品/删除/右键重命名）。
+                    tab == PageTab.SUBTITLES -> LocalSubtitlesContent(
+                        ui = ui,
+                        palette = palette,
+                        subtitles = subtitles,
+                        groups = subtitleGroups,
+                        openWorkId = subtitleGroupWorkId,
+                        loading = subtitlesLoading,
+                        localWorkIds = localWorkIdSet(localWorks),
+                        onOpenGroup = { workId -> subtitleGroupWorkId = workId },
+                        onOpenWork = { entry -> openSubtitleWork(entry) },
+                        onLocate = { entry -> revealLocalPath(entry.path().toString()) },
+                        onDelete = { entry -> deleteSubtitle(entry) },
+                        onRename = { entry ->
+                            pendingRenameSubtitle = entry
+                            renameSubtitleText = entry.fileName().removeSuffix(".lrc")
+                            renameSubtitleError = null
                         },
                     )
 
@@ -1809,7 +2969,25 @@ internal fun AsmrPage(ui: NativeUi) {
                 onConfirm = performDeleteLocalFile,
             )
         }
+        // v21：清空历史浏览确认。
+        if (historyClearPending) {
+            ConfirmDeleteDialog(
+                ui = ui,
+                palette = palette,
+                message = "清空全部浏览历史？\n只会删除历史记录，不会影响下载与歌单，不可恢复。",
+                busy = historyClearBusy,
+                onCancel = {
+                    if (!historyClearBusy) historyClearPending = false
+                },
+                onConfirm = clearHistory,
+            )
+        }
         if (previewLoading || previewBytes != null) {
+            val previewCount = if (previewLocalFiles.isNotEmpty()) {
+                previewLocalFiles.size
+            } else {
+                previewEntries.size
+            }
             ImagePreviewOverlay(
                 ui = ui,
                 palette = palette,
@@ -1817,21 +2995,42 @@ internal fun AsmrPage(ui: NativeUi) {
                 bytes = previewBytes,
                 loading = previewLoading,
                 index = previewIndex,
-                count = previewEntries.size,
+                count = previewCount,
                 onPrevious = if (previewIndex > 0) {
-                    { loadPreview(previewEntries, previewIndex - 1) }
+                    { previewNavigate(previewIndex - 1) }
                 } else {
                     null
                 },
-                onNext = if (previewIndex < previewEntries.size - 1) {
-                    { loadPreview(previewEntries, previewIndex + 1) }
+                onNext = if (previewIndex < previewCount - 1) {
+                    { previewNavigate(previewIndex + 1) }
                 } else {
                     null
                 },
                 onClose = {
                     previewBytes = null
                     previewLoading = false
+                    previewLocalFiles = emptyList()
                 },
+            )
+        }
+
+        // v18：字幕重命名对话框（右键本地字幕条目触发）。
+        val renameTarget = pendingRenameSubtitle
+        if (renameTarget != null) {
+            RenameSubtitleDialog(
+                ui = ui,
+                palette = palette,
+                value = renameSubtitleText,
+                error = renameSubtitleError,
+                busy = renameSubtitleBusy,
+                onValueChange = { renameSubtitleText = it; renameSubtitleError = null },
+                onDismiss = {
+                    if (!renameSubtitleBusy) {
+                        pendingRenameSubtitle = null
+                        renameSubtitleError = null
+                    }
+                },
+                onSubmit = submitRenameSubtitle,
             )
         }
     }
@@ -1990,6 +3189,143 @@ private fun CreatePlaylistDialog(
         }
     }
 }
+
+/** v18：RJ 右侧的 DLsite 超链接（文本 + 外链箭头图标，点击用系统浏览器打开）。 */
+@Composable
+private fun DlsiteLink(ui: NativeUi, palette: NativeUi.Palette, sourceId: String) {
+    val url = dlsiteUrl(sourceId)
+    Row(
+        Modifier.clip(palette.shape())
+            .background(Color(palette.accent().toULong()).copy(alpha = 0.16f))
+            .clickable {
+                if (url == null) {
+                    ui.toast("该作品没有 RJ 编号，无法打开 DLsite", true)
+                } else if (!AsmrDownloads.browseUrl(url)) {
+                    ui.toast("无法打开 DLsite 链接（浏览器不可用）", true)
+                }
+            }
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        ui.text(
+            "DLsite",
+            Modifier,
+            palette.sub().copy(color = Color(palette.accent().toULong()), fontSize = 11.sp),
+            currentComposer,
+        )
+        ui.text(
+            "↗",
+            Modifier,
+            palette.sub().copy(color = Color(palette.accent().toULong()), fontSize = 12.sp),
+            currentComposer,
+        )
+    }
+}
+
+/** v18：本地字幕重命名对话框（保留 .lrc 扩展名；重名由存储层自动加序号）。 */
+@Composable
+private fun RenameSubtitleDialog(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    value: String,
+    error: String?,
+    busy: Boolean,
+    onValueChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSubmit: () -> Unit,
+) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)).clickable { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier.width(380.dp).clip(palette.shape())
+                .background(Color(palette.pageBackground().toULong()))
+                .clickable { }
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            ui.text(
+                "重命名字幕",
+                Modifier,
+                palette.main().copy(
+                    color = Color(palette.text().toULong()),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                currentComposer,
+            )
+            ui.text(
+                "输入新的字幕文件名（无需输入 .lrc；重名会自动加序号）。",
+                Modifier,
+                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                currentComposer,
+            )
+            var focused by remember { mutableStateOf(false) }
+            Box(
+                Modifier.fillMaxWidth().height(38.dp).clip(palette.shape())
+                    .background(Color(palette.background().toULong()))
+                    .border(
+                        1.dp,
+                        if (focused) {
+                            Color(palette.accent().toULong())
+                        } else {
+                            Color(palette.secondary().toULong()).copy(alpha = 0.55f)
+                        },
+                        palette.shape(),
+                    )
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    ui.text(
+                        "字幕文件名",
+                        Modifier,
+                        palette.sub().copy(color = Color(palette.text().toULong()).copy(alpha = 0.55f)),
+                        currentComposer,
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = { input ->
+                        if (!busy) {
+                            onValueChange(input.take(120))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+                    singleLine = true,
+                    textStyle = palette.main().copy(color = Color(palette.text().toULong())),
+                    cursorBrush = SolidColor(Color(palette.accent().toULong())),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { onSubmit() }),
+                )
+            }
+            if (error != null) {
+                ui.text(
+                    error,
+                    Modifier,
+                    palette.sub().copy(color = Color(palette.accent().toULong())),
+                    2,
+                    1,
+                    currentComposer,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton(ui, palette, "取消", enabled = !busy, onClick = onDismiss)
+                ActionButton(
+                    ui,
+                    palette,
+                    if (busy) "重命名中…" else "重命名",
+                    primary = true,
+                    enabled = !busy && value.trim().isNotEmpty(),
+                    onClick = onSubmit,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ImagePreviewOverlay(
     ui: NativeUi,
@@ -3093,6 +4429,234 @@ private fun WorkGrid(
     }
 }
 
+/** v21：历史浏览内容（limit=0 时只显示「已关闭」提示；已有历史保留）。 */
+@Composable
+private fun HistoryContent(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    columns: Int,
+    entries: List<AsmrHistoryStore.Entry>,
+    loading: Boolean,
+    limit: Int,
+    localWorkIds: Set<Long>,
+    onOpen: (AsmrHistoryStore.Entry) -> Unit,
+    onRemove: (AsmrHistoryStore.Entry) -> Unit,
+) {
+    when {
+        limit <= 0 -> Notice(
+            ui,
+            palette,
+            "历史浏览已关闭。可在 设置 → 历史浏览记录保存数量 → 改为 10/20/50/100/200 条 开启。",
+        )
+        loading && entries.isEmpty() -> Notice(ui, palette, "正在读取浏览历史…")
+        entries.isEmpty() -> Notice(ui, palette, "还没有浏览记录")
+        else -> HistoryGrid(ui, palette, entries, columns, localWorkIds, onOpen, onRemove)
+    }
+}
+
+/** v21：历史浏览网格（自适应列数；本地条目读本地封面）。 */
+@Composable
+private fun HistoryGrid(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    entries: List<AsmrHistoryStore.Entry>,
+    columns: Int,
+    localWorkIds: Set<Long>,
+    onOpen: (AsmrHistoryStore.Entry) -> Unit,
+    onRemove: (AsmrHistoryStore.Entry) -> Unit,
+) {
+    val safeColumns = columns.coerceIn(1, 8)
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        items(entries.chunked(safeColumns)) { rowEntries ->
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                for (entry in rowEntries) {
+                    HistoryCard(
+                        ui = ui,
+                        palette = palette,
+                        entry = entry,
+                        localExists = !entry.local() || entry.workId() in localWorkIds,
+                        onOpen = { onOpen(entry) },
+                        onRemove = { onRemove(entry) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                repeat(safeColumns - rowEntries.size) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+/** v21：单条历史卡片（封面、标题、RJ、在线/已下载标记、相对时间、右上 × 删除）。 */
+@Composable
+private fun HistoryCard(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    entry: AsmrHistoryStore.Entry,
+    localExists: Boolean,
+    onOpen: () -> Unit,
+    onRemove: () -> Unit,
+    modifier: Modifier,
+) {
+    Column(
+        modifier.fillMaxWidth().clip(palette.shape())
+            .background(Color(palette.background().toULong()))
+            .clickable { onOpen() }
+            .padding(10.dp),
+    ) {
+        Box(Modifier.fillMaxWidth()) {
+            HistoryCover(ui, palette, entry, Modifier.fillMaxWidth())
+            Box(
+                Modifier.align(Alignment.TopStart).padding(6.dp).clip(palette.shape())
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                ui.text(
+                    historySourceBadge(entry, localExists),
+                    Modifier,
+                    palette.sub().copy(color = Color.White, fontSize = 10.sp),
+                    currentComposer,
+                )
+            }
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(6.dp).size(22.dp)
+                    .clip(palette.shape())
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable { onRemove() },
+                contentAlignment = Alignment.Center,
+            ) {
+                ui.text(
+                    "×",
+                    Modifier,
+                    palette.sub().copy(color = Color.White, fontSize = 14.sp),
+                    currentComposer,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        ui.text(
+            entry.title(),
+            Modifier.fillMaxWidth(),
+            palette.main().copy(
+                color = Color(palette.text().toULong()),
+                fontWeight = FontWeight.Medium,
+            ),
+            2,
+            1,
+            currentComposer,
+        )
+        if (entry.circleName().isNotBlank()) {
+            ui.text(
+                entry.circleName(),
+                Modifier.fillMaxWidth(),
+                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                1,
+                1,
+                currentComposer,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (entry.sourceId().isNotBlank()) {
+                ui.text(
+                    entry.sourceId(),
+                    Modifier.clip(palette.shape())
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .clickable {
+                            val rj = entry.sourceId()
+                            val copied = copyToClipboard(rj)
+                            ui.toast(
+                                if (copied) "已复制 $rj" else "复制失败：剪贴板不可用",
+                                !copied,
+                            )
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    palette.sub().copy(color = Color.White, fontSize = 10.sp),
+                    currentComposer,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            ui.text(
+                historyRelativeTime(entry.openedAt()),
+                Modifier,
+                palette.sub().copy(
+                    color = Color(palette.secondary().toULong()),
+                    fontSize = 10.sp,
+                ),
+                1,
+                1,
+                currentComposer,
+            )
+        }
+    }
+}
+
+/** v21：历史卡片封面（本地条目读 coverPath，在线条目走封面缓存）。 */
+@Composable
+private fun HistoryCover(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    entry: AsmrHistoryStore.Entry,
+    modifier: Modifier,
+) {
+    var bytes by remember(entry.workId(), entry.local(), entry.coverPath(), entry.coverUrl()) {
+        mutableStateOf<ByteArray?>(null)
+    }
+    LaunchedEffect(entry.workId(), entry.local(), entry.coverPath(), entry.coverUrl()) {
+        bytes = withContext(Dispatchers.IO) {
+            try {
+                if (entry.local() && entry.coverPath().isNotBlank()) {
+                    java.nio.file.Files.readAllBytes(
+                        java.nio.file.Path.of(entry.coverPath())
+                    )
+                } else if (entry.coverUrl().isNotBlank()) {
+                    ui.uiState()?.cover(entry.coverUrl())
+                } else {
+                    null
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+    val bitmap = rememberThumbnail(ui, bytes)
+    val ratio = if (bitmap != null) {
+        bitmap.width.toFloat() / bitmap.height.toFloat().coerceAtLeast(1f)
+    } else {
+        3f / 4f
+    }
+    Box(
+        modifier.clip(palette.shape())
+            .background(Color(palette.secondary().toULong()).copy(alpha = 0.10f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = entry.title(),
+                modifier = Modifier.fillMaxWidth().aspectRatio(ratio),
+                contentScale = ContentScale.Fit,
+            )
+        } else {
+            ui.text(
+                "封面",
+                Modifier,
+                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                currentComposer,
+            )
+        }
+    }
+}
+
 @Composable
 private fun WorkCard(
     ui: NativeUi,
@@ -3330,6 +4894,7 @@ private fun DetailPanel(
     onPreviewCover: (work: AsmrWork) -> Unit,
     onOpenCircle: (AsmrWork) -> Unit,
     onOpenVa: (String) -> Unit,
+    onUploadSubtitle: (SubtitleTarget) -> Unit,
     detailTopSignal: Int,
 ) {
     val work = detail?.work()
@@ -3458,20 +5023,27 @@ private fun DetailPanel(
                     1,
                     currentComposer,
                 )
-                val rj = state.service()?.workSourceId(work) ?: ""
+                val rj = (state.service()?.workSourceId(work) ?: "").ifBlank { work.sourceId() }
                 if (rj.isNotBlank()) {
-                    ui.text(
-                        rj,
-                        Modifier.clip(palette.shape())
-                            .background(Color.Black.copy(alpha = 0.55f))
-                            .clickable {
-                                val copied = copyToClipboard(rj)
-                                onStatus(if (copied) "已复制 $rj" else "复制失败：剪贴板不可用")
-                            }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        palette.sub().copy(color = Color.White, fontSize = 11.sp),
-                        currentComposer,
-                    )
+                    // v18：RJ 右侧增加 DLsite 超链接（点击用系统浏览器打开）。
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ui.text(
+                            rj,
+                            Modifier.clip(palette.shape())
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .clickable {
+                                    val copied = copyToClipboard(rj)
+                                    onStatus(if (copied) "已复制 $rj" else "复制失败：剪贴板不可用")
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            palette.sub().copy(color = Color.White, fontSize = 11.sp),
+                            currentComposer,
+                        )
+                        DlsiteLink(ui, palette, rj)
+                    }
                 }
                 ui.text(
                     "社团：" + work.circleName() + " ›",
@@ -3590,6 +5162,37 @@ private fun DetailPanel(
                             if (!selectMode) {
                                 selectedKeys = emptySet()
                             }
+                        },
+                    )
+                    // v18/v19：上传本地字幕（多选；可按文件名匹配音频，未匹配时关联当前/首音频/作品级）。
+                    ActionButton(
+                        ui,
+                        palette,
+                        "上传字幕",
+                        enabled = workId > 0L,
+                        onClick = {
+                            val audioTargets = ArrayList<SubtitleAudioTarget>()
+                            var audioIdx = 0
+                            while (audioIdx < audios.size) {
+                                val audio = audios[audioIdx]
+                                audioTargets.add(
+                                    SubtitleAudioTarget(
+                                        audio.title(),
+                                        subtitleAudioKey(audio.hash(), audio.title()),
+                                        "saltasmr:asmr:$workId:${audio.id()}",
+                                    )
+                                )
+                                audioIdx++
+                            }
+                            onUploadSubtitle(
+                                SubtitleTarget(
+                                    workId = workId,
+                                    sourceId = work.sourceId(),
+                                    workTitle = work.title(),
+                                    audioTargets = audioTargets,
+                                    preferredIndex = audioIndex,
+                                )
+                            )
                         },
                     )
                 }
@@ -4877,7 +6480,7 @@ private fun findLocalSubtitleText(work: AsmrLocalStore.LocalWork,
     }
 }
 
-/** v12：下载任务列表（已下载页顶部；多任务并行/排队/取消/清除已完成）。 */
+/** v18：下载任务列表（同一作品合并一张卡片；卡片内最多 concurrency 条文件级进度条）。 */
 @Composable
 private fun DownloadTaskList(
     ui: NativeUi,
@@ -4891,10 +6494,58 @@ private fun DownloadTaskList(
     if (tasks.isEmpty()) {
         return
     }
-    val downloading = tasks.filter { it.running() && !it.finished() }
-    val queued = tasks.filter { it.queued() && !it.finished() }
-    val done = tasks.count { it.finished() }
+    // v18：显式循环归类，避免 K2+Compose 后端对内联 lambda 的敏感点。
+    val downloading = ArrayList<AsmrDownloads.Task>()
+    val queued = ArrayList<AsmrDownloads.Task>()
+    var done = 0
+    var taskIndex = 0
+    while (taskIndex < tasks.size) {
+        val task = tasks[taskIndex]
+        taskIndex++
+        if (task.finished()) {
+            done++
+        } else if (task.running()) {
+            downloading.add(task)
+        } else if (task.queued()) {
+            queued.add(task)
+        }
+    }
     val concurrency = manager.concurrency().coerceIn(1, 5)
+    // v18：同一作品（workId 相同；匿名任务按标题）合并成一张卡片；批量下载/多次提交也只出一张。
+    val groups = LinkedHashMap<String, MutableList<AsmrDownloads.Task>>()
+    var downloadIndex = 0
+    while (downloadIndex < downloading.size) {
+        val task = downloading[downloadIndex]
+        downloadIndex++
+        val key = downloadMergeKey(task)
+        val existingGroup = groups[key]
+        if (existingGroup == null) {
+            val created = ArrayList<AsmrDownloads.Task>()
+            created.add(task)
+            groups[key] = created
+        } else {
+            existingGroup.add(task)
+        }
+    }
+    // 同一作品尚未开始的任务也并进当前卡片（计入「待下载 N 个」），不单独排队刷屏。
+    val queuedOther = ArrayList<AsmrDownloads.Task>()
+    var queuedIndex = 0
+    while (queuedIndex < queued.size) {
+        val task = queued[queuedIndex]
+        queuedIndex++
+        val group = groups[downloadMergeKey(task)]
+        if (group != null) {
+            group.add(task)
+        } else {
+            queuedOther.add(task)
+        }
+    }
+    var queuedFiles = 0
+    var queuedFileIndex = 0
+    while (queuedFileIndex < queuedOther.size) {
+        queuedFiles += queuedOther[queuedFileIndex].files().size
+        queuedFileIndex++
+    }
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)
             .clip(palette.shape())
@@ -4904,7 +6555,7 @@ private fun DownloadTaskList(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             ui.text(
-                "下载中 ${downloading.size} · 排队 ${queued.size} · 完成 $done",
+                "下载中 ${groups.size} · 排队 ${queued.size} · 完成 $done",
                 Modifier.weight(1f),
                 palette.main().copy(color = Color(palette.text().toULong())),
                 1,
@@ -4913,19 +6564,13 @@ private fun DownloadTaskList(
             )
             ActionButton(ui, palette, "清除已完成", enabled = done > 0, onClick = onClearFinished)
         }
-        // v15.1：每个并发槽位一条「当前正在下载文件」的进度条；正在下载的任务必须全部显示
-        //（正常活跃数 ≤ 配置并发数；若运行中把并发调小，也按实际活跃数全部显示，不能少显示）。
-        val slotTasks = downloading.take(maxOf(concurrency, downloading.size))
-        for (task in slotTasks) {
-            DownloadWorkCard(ui, palette, task, queued = false, queueIndex = 0, onCancel = onCancel)
+        for (group in groups.values) {
+            DownloadWorkCard(ui, palette, group, concurrency, onCancel)
         }
-        // 排队作品只显示「排队中」与等待位次，不显示进度条。
-        for ((index, task) in queued.take(6).withIndex()) {
-            DownloadWorkCard(ui, palette, task, queued = true, queueIndex = index + 1, onCancel = onCancel)
-        }
-        if (queued.size > 6) {
+        // v18：排队只显示待下载数量，不逐作品/逐文件刷屏。
+        if (queuedOther.isNotEmpty()) {
             ui.text(
-                "还有 ${queued.size - 6} 个作品排队中…",
+                "排队中 · ${queuedOther.size} 个作品 · 待下载 $queuedFiles 个文件",
                 Modifier.fillMaxWidth(),
                 palette.sub().copy(color = Color(palette.secondary().toULong())),
                 1,
@@ -4946,30 +6591,62 @@ private fun DownloadTaskList(
     }
 }
 
-/** v15.1：单个作品下载卡片（进行中=仅「当前文件」进度条；排队=仅显示排队中）。 */
+/** v18：同一作品（可能包含多次提交/批量下载的任务）合并卡片。 */
 @Composable
 private fun DownloadWorkCard(
     ui: NativeUi,
     palette: NativeUi.Palette,
-    task: AsmrDownloads.Task,
-    queued: Boolean,
-    queueIndex: Int,
+    tasks: List<AsmrDownloads.Task>,
+    concurrency: Int,
     onCancel: (AsmrDownloads.Task) -> Unit,
 ) {
-    val statusColor = if (queued) {
-        Color(palette.secondary().toULong())
-    } else {
-        Color(palette.accent().toULong())
+    val firstTask = tasks.firstOrNull()
+    val rawLabel = if (firstTask == null) "" else firstTask.label()
+    val label = if (rawLabel.isBlank()) "下载任务" else rawLabel
+    // v18：显式循环累计/收集，避免内联 sumOf / flatMap / sortedBy 的代码生成敏感点。
+    var totalFiles = 0
+    var completedFiles = 0
+    val activeFiles = ArrayList<AsmrDownloads.FileProgress>()
+    var taskIndex = 0
+    while (taskIndex < tasks.size) {
+        val task = tasks[taskIndex]
+        taskIndex++
+        totalFiles += task.total()
+        completedFiles += task.completed()
+        val files = task.activeFiles()
+        var fileIndex = 0
+        while (fileIndex < files.size) {
+            activeFiles.add(files[fileIndex])
+            fileIndex++
+        }
+    }
+    var sortIndex = 1
+    while (sortIndex < activeFiles.size) {
+        val current = activeFiles[sortIndex]
+        var j = sortIndex - 1
+        while (j >= 0 && activeFiles[j].number() > current.number()) {
+            activeFiles[j + 1] = activeFiles[j]
+            j--
+        }
+        activeFiles[j + 1] = current
+        sortIndex++
+    }
+    val pendingFiles = (totalFiles - completedFiles - activeFiles.size).coerceAtLeast(0)
+    val progressFiles = ArrayList<AsmrDownloads.FileProgress>()
+    var takeIndex = 0
+    while (takeIndex < activeFiles.size && takeIndex < concurrency) {
+        progressFiles.add(activeFiles[takeIndex])
+        takeIndex++
     }
     Column(
         Modifier.fillMaxWidth().clip(palette.shape())
             .background(Color(palette.pageBackground().toULong()))
             .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             ui.text(
-                task.label(),
+                label,
                 Modifier.weight(1f),
                 palette.main().copy(color = Color(palette.text().toULong())),
                 1,
@@ -4977,38 +6654,35 @@ private fun DownloadWorkCard(
                 currentComposer,
             )
             ui.text(
-                if (queued) "排队中" else "下载中",
+                "下载中",
                 Modifier,
-                palette.sub().copy(color = statusColor),
+                palette.sub().copy(color = Color(palette.accent().toULong())),
                 1,
                 1,
                 currentComposer,
             )
             Spacer(Modifier.width(6.dp))
-            ActionButton(ui, palette, "取消", onClick = { onCancel(task) })
+            ActionButton(ui, palette, "取消") {
+                var cancelIndex = 0
+                while (cancelIndex < tasks.size) {
+                    onCancel(tasks[cancelIndex])
+                    cancelIndex++
+                }
+            }
         }
-        if (queued) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             ui.text(
-                "排队中 · 等待第 $queueIndex 位",
-                Modifier.fillMaxWidth(),
+                "文件 $completedFiles/$totalFiles · 并行 ${progressFiles.size}",
+                Modifier,
                 palette.sub().copy(color = Color(palette.secondary().toULong())),
                 1,
                 1,
                 currentComposer,
             )
-        } else {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Spacer(Modifier.weight(1f))
+            if (pendingFiles > 0) {
                 ui.text(
-                    "文件 ${task.currentIndex()}/${task.total()}",
-                    Modifier,
-                    palette.sub().copy(color = Color(palette.secondary().toULong())),
-                    1,
-                    1,
-                    currentComposer,
-                )
-                Spacer(Modifier.weight(1f))
-                ui.text(
-                    "${(task.fileFraction().coerceIn(0f, 1f) * 100f).toInt()}%",
+                    "待下载 $pendingFiles 个",
                     Modifier,
                     palette.sub().copy(color = Color(palette.accent().toULong())),
                     1,
@@ -5016,39 +6690,91 @@ private fun DownloadWorkCard(
                     currentComposer,
                 )
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                ui.text(
-                    task.currentName().ifBlank { "等待开始…" },
-                    Modifier.weight(1f),
-                    palette.sub().copy(color = Color(palette.secondary().toULong())),
-                    1,
-                    1,
-                    currentComposer,
-                )
-                ui.text(
-                    task.bytesText(),
-                    Modifier,
-                    palette.sub().copy(
-                        color = Color(palette.secondary().toULong()),
-                        fontSize = 11.sp,
-                    ),
-                    1,
-                    1,
-                    currentComposer,
-                )
-            }
-            // v15.1：只显示「当前正在下载文件」的进度条；不再显示任务级/作品总进度条。
-            Box(
-                Modifier.fillMaxWidth().height(4.dp).clip(palette.shape())
-                    .background(Color(palette.secondary().toULong()).copy(alpha = 0.25f)),
-            ) {
-                Box(
-                    Modifier.fillMaxWidth(task.fileFraction().coerceIn(0f, 1f))
-                        .height(4.dp).clip(palette.shape())
-                        .background(Color(palette.accent().toULong())),
-                )
+        }
+        if (progressFiles.isEmpty()) {
+            ui.text(
+                "准备中…",
+                Modifier.fillMaxWidth(),
+                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                1,
+                1,
+                currentComposer,
+            )
+        } else {
+            for ((slot, progress) in progressFiles.withIndex()) {
+                // v19：并发槽位用「槽序号」作稳定 key（不用文件名），文件切换时不重建动画节点，
+                // 进度从 100% 自然过渡到新文件的 0%，避免突跳。
+                key(slot) {
+                    DownloadFileProgressRow(ui, palette, progress, slot)
+                }
             }
         }
+    }
+}
+
+/** v19：单文件级进度条（animateFloatAsState + tween(250ms, LinearEasing) 平滑插值）。 */
+@Composable
+private fun DownloadFileProgressRow(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    progress: AsmrDownloads.FileProgress,
+    slot: Int,
+) {
+    val target = progress.fraction().coerceIn(0f, 1f)
+    val animated by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 250, easing = LinearEasing),
+        label = "download-file-$slot",
+    )
+    Column(
+        Modifier.fillMaxWidth().heightIn(min = 44.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            ui.text(
+                progress.name().ifBlank { "文件 ${progress.number()}" },
+                Modifier.weight(1f),
+                palette.sub().copy(
+                    color = Color(palette.text().toULong()),
+                    fontSize = 12.sp,
+                ),
+                1,
+                1,
+                currentComposer,
+            )
+            ui.text(
+                "${(animated * 100f).toInt()}%",
+                Modifier,
+                palette.sub().copy(
+                    color = Color(palette.accent().toULong()),
+                    fontSize = 11.sp,
+                ),
+                1,
+                1,
+                currentComposer,
+            )
+        }
+        Box(
+            Modifier.fillMaxWidth().height(4.dp).clip(palette.shape())
+                .background(Color(palette.secondary().toULong()).copy(alpha = 0.25f)),
+        ) {
+            Box(
+                Modifier.fillMaxWidth(animated).height(4.dp).clip(palette.shape())
+                    .background(Color(palette.accent().toULong())),
+            )
+        }
+        ui.text(
+            "已下载 " + formatSize(progress.downloaded()) +
+                if (progress.total() > 0L) " / " + formatSize(progress.total()) else "",
+            Modifier.fillMaxWidth(),
+            palette.sub().copy(
+                color = Color(palette.secondary().toULong()),
+                fontSize = 10.sp,
+            ),
+            1,
+            1,
+            currentComposer,
+        )
     }
 }
 @Composable
@@ -5156,15 +6882,28 @@ private fun LocalDetailPanel(
     palette: NativeUi.Palette,
     work: AsmrLocalStore.LocalWork,
     playing: Boolean,
+    audioIndex: Int,
     onBack: () -> Unit,
     onPlayAll: (AsmrLocalStore.LocalWork) -> Unit,
+    onPlayFile: (AsmrLocalStore.LocalWork, Int) -> Unit,
     onDelete: (AsmrLocalStore.LocalWork) -> Unit,
     onRedownload: (AsmrLocalStore.LocalWork) -> Unit,
     onDeleteFile: (AsmrLocalStore.LocalFile) -> Unit,
-    onPreviewImage: (AsmrLocalStore.LocalFile) -> Unit,
+    onPreviewCover: (AsmrLocalStore.LocalWork) -> Unit,
+    onPreviewImages: (List<AsmrLocalStore.LocalFile>, Int) -> Unit,
+    onUploadSubtitle: (SubtitleTarget) -> Unit,
+    onOpenOnline: (AsmrLocalStore.LocalWork) -> Unit,
+    onReveal: (AsmrLocalStore.LocalWork) -> Unit,
     onStatus: (String) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
+    val localAudios = work.audioFiles()
+    val selectedAudioIndex = audioIndex.coerceIn(0, (localAudios.size - 1).coerceAtLeast(0))
+    val selectedAudio = localAudios.getOrNull(selectedAudioIndex)
+    val expanded = remember(work.dir()) { mutableStateMapOf<String, Boolean>() }
+    val defaultExpanded = ui.uiState()?.let { !it.detailFoldersCollapsed() } ?: false
+    val tree = remember(work.dir(), work.files()) { buildLocalTree(work.files()) }
+    val imageGroups = remember(work.files()) { buildImageGroups(work.files()) }
+    val rj = work.sourceId().ifBlank { work.rj() }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 96.dp),
@@ -5181,19 +6920,64 @@ private fun LocalDetailPanel(
                 palette.main().copy(color = Color(palette.text().toULong()), fontSize = 18.sp),
                 currentComposer,
             )
+        }
+        // v18：操作行（含新增的上传字幕 / 线上详情 / 资源管理器）。
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             ActionButton(
                 ui,
                 palette,
                 if (playing) "播放中…" else "离线播放全部",
                 primary = true,
-                enabled = !playing && work.audioFiles().isNotEmpty(),
+                enabled = !playing && localAudios.isNotEmpty(),
                 onClick = { onPlayAll(work) },
             )
+            ActionButton(
+                ui,
+                palette,
+                "上传字幕",
+                enabled = work.workId() > 0L,
+                onClick = {
+                    val audioTargets = ArrayList<SubtitleAudioTarget>()
+                    var audioIdx = 0
+                    while (audioIdx < localAudios.size) {
+                        val audio = localAudios[audioIdx]
+                        audioTargets.add(
+                            SubtitleAudioTarget(
+                                audio.title(),
+                                subtitleAudioKey(audio.hash(), audio.title()),
+                                "saltasmr:local:${work.workId()}:$audioIdx",
+                            )
+                        )
+                        audioIdx++
+                    }
+                    onUploadSubtitle(
+                        SubtitleTarget(
+                            workId = work.workId(),
+                            sourceId = rj,
+                            workTitle = work.title(),
+                            audioTargets = audioTargets,
+                            preferredIndex = selectedAudioIndex,
+                        )
+                    )
+                },
+            )
+            ActionButton(ui, palette, "查看线上详情", onClick = { onOpenOnline(work) })
+            ActionButton(ui, palette, "在资源管理器查看", onClick = { onReveal(work) })
             ActionButton(ui, palette, "重新下载", onClick = { onRedownload(work) })
             ActionButton(ui, palette, "删除下载", onClick = { onDelete(work) })
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            LocalCoverBox(ui, palette, work.coverPath(), Modifier.width(180.dp), dynamicRatio = true)
+            // v18：封面可点击查看大图（复用预览遮罩）。
+            Box(
+                Modifier.width(180.dp).clip(palette.shape())
+                    .clickable { onPreviewCover(work) },
+            ) {
+                LocalCoverBox(ui, palette, work.coverPath(), Modifier.fillMaxWidth(), dynamicRatio = true)
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 ui.text(
                     work.title(),
@@ -5209,11 +6993,26 @@ private fun LocalDetailPanel(
                     palette.sub().copy(color = Color(palette.secondary().toULong())),
                     currentComposer,
                 )
+                // v18：RJ + DLsite 超链接。
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ui.text(
+                        "RJ：" + (if (rj.isBlank()) "未知" else rj),
+                        Modifier,
+                        palette.sub().copy(color = Color(palette.secondary().toULong())),
+                        currentComposer,
+                    )
+                    if (rj.isNotBlank()) {
+                        DlsiteLink(ui, palette, rj)
+                    }
+                }
                 if (work.tags().isNotEmpty()) {
                     ui.text(
                         "标签：" + work.tags().joinToString(" · "),
                         Modifier.fillMaxWidth(),
-                        palette.sub().copy(color = Color(palette.secondary().toULong())),
+                        palette.sub().copy(color = Color(palette.accent().toULong())),
                         2,
                         1,
                         currentComposer,
@@ -5228,64 +7027,330 @@ private fun LocalDetailPanel(
                     currentComposer,
                 )
                 ui.text(
-                    "共 ${work.files().size} 个文件（音频 ${work.audioFiles().size} 首）；离线播放不访问网络。",
+                    "共 ${work.files().size} 个文件（音频 ${localAudios.size} 首）；离线播放不访问网络。",
                     Modifier.fillMaxWidth(),
                     palette.sub().copy(color = Color(palette.accent().toULong())),
                     2,
                     1,
                     currentComposer,
                 )
+                if (selectedAudio != null) {
+                    ui.text(
+                        "上传字幕关联音频：${selectedAudio.title()}（播放该音频时自动加载）",
+                        Modifier.fillMaxWidth(),
+                        palette.sub().copy(color = Color(palette.secondary().toULong())),
+                        2,
+                        1,
+                        currentComposer,
+                    )
+                }
             }
         }
         ui.text(
-            "文件目录（点击音频离线播放；图片预览；PDF/其它用系统应用打开；字幕在播放时自动加载）",
+            "文件目录（按下载时的 folder 层级显示；点击文件夹展开/收起；点击音频离线播放；图片同目录可左右/滚轮切换；PDF/其它用系统应用打开）",
             Modifier,
             palette.sub().copy(color = Color(palette.secondary().toULong())),
             currentComposer,
         )
-        for (file in work.files()) {
-            Row(
-                Modifier.fillMaxWidth().clip(palette.shape())
-                    .clickable {
-                        when {
-                            file.audio() -> onPlayAll(work)
-                            file.text() -> onStatus("离线播放时会自动加载该字幕：${file.title()}")
-                            file.type() == "image" -> onPreviewImage(file)
-                            else -> {
-                                val ok = AsmrDownloads.openFile(java.nio.file.Path.of(file.localPath()))
-                                onStatus(
-                                    if (ok) "已用系统默认应用打开：${file.title()}"
-                                    else "无法打开该文件类型：${file.title()}"
-                                )
+        val expandedSnapshot = expanded.toMap()
+        val rows = mutableListOf<LocalTreeRow>()
+        flattenLocalTree(tree, expandedSnapshot, defaultExpanded, 0, rows)
+        for (row in rows) {
+            val depthStart = (8 + row.depth * 16).dp
+            val folderNode = row.folderNode
+            val file = row.file
+            if (folderNode != null) {
+                val open = expandedSnapshot[folderNode.folder] ?: defaultExpanded
+                val total = countLocalFiles(folderNode)
+                Row(
+                    Modifier.fillMaxWidth().clip(palette.shape())
+                        .clickable { expanded[folderNode.folder] = !open }
+                        .padding(start = depthStart, top = 6.dp, bottom = 6.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ui.text(
+                        if (open) "▾" else "▸",
+                        Modifier.width(20.dp),
+                        palette.sub().copy(color = Color(palette.accent().toULong())),
+                        currentComposer,
+                    )
+                    ui.text(
+                        folderNode.name,
+                        Modifier.weight(1f),
+                        palette.main().copy(color = Color(palette.text().toULong())),
+                        1,
+                        1,
+                        currentComposer,
+                    )
+                    ui.text(
+                        "$total 个文件",
+                        Modifier,
+                        palette.sub().copy(color = Color(palette.secondary().toULong())),
+                        currentComposer,
+                    )
+                }
+            } else if (file != null) {
+                Row(
+                    Modifier.fillMaxWidth().clip(palette.shape())
+                        .clickable {
+                            when {
+                                file.audio() -> {
+                                    val audioList = localAudios
+                                    val index = audioList.indexOf(file).coerceAtLeast(0)
+                                    onPlayFile(work, index)
+                                }
+                                file.text() -> onStatus("离线播放时会自动加载该字幕：${file.title()}")
+                                file.type() == "image" -> {
+                                    val group = imageGroups[file.folder()] ?: listOf(file)
+                                    val index = group.indexOf(file).coerceAtLeast(0)
+                                    onPreviewImages(group, index)
+                                }
+                                else -> {
+                                    val ok = AsmrDownloads.openFile(
+                                        java.nio.file.Path.of(file.localPath())
+                                    )
+                                    onStatus(
+                                        if (ok) {
+                                            "已用系统默认应用打开：${file.title()}"
+                                        } else {
+                                            "无法打开该文件类型：${file.title()}"
+                                        }
+                                    )
+                                }
                             }
                         }
-                    }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(start = depthStart, top = 6.dp, bottom = 6.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ui.text(
+                        localFileIcon(file),
+                        Modifier.width(26.dp),
+                        palette.sub().copy(color = Color(palette.accent().toULong())),
+                        currentComposer,
+                    )
+                    ui.text(
+                        file.title(),
+                        Modifier.weight(1f),
+                        palette.main().copy(color = Color(palette.text().toULong())),
+                        1,
+                        1,
+                        currentComposer,
+                    )
+                    ui.text(
+                        localFileType(file) + " · " + formatSize(file.size()),
+                        Modifier,
+                        palette.sub().copy(color = Color(palette.secondary().toULong())),
+                        currentComposer,
+                    )
+                    ActionButton(ui, palette, "删除", onClick = { onDeleteFile(file) })
+                }
+            }
+        }
+    }
+}
+
+/** v18/v19：本地字幕板块（一级按作品分组 → 二级该作品字幕；定位/查看作品/删除/右键重命名）。 */
+@Composable
+private fun LocalSubtitlesContent(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    subtitles: List<AsmrSubtitleStore.LocalSubtitle>,
+    groups: List<SubtitleWorkGroup>,
+    openWorkId: Long,
+    loading: Boolean,
+    localWorkIds: Set<Long>,
+    onOpenGroup: (Long) -> Unit,
+    onOpenWork: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+    onLocate: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+    onDelete: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+    onRename: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        when {
+            loading && subtitles.isEmpty() -> Notice(ui, palette, "正在读取本地字幕…")
+            subtitles.isEmpty() -> Notice(
+                ui,
+                palette,
+                "还没有上传字幕：在作品详情（在线/本地）点「上传字幕」即可保存到存储目录。",
+            )
+            openWorkId <= 0L -> LazyColumn(
+                Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                items(groups) { group ->
+                    SubtitleWorkGroupRow(
+                        ui = ui,
+                        palette = palette,
+                        group = group,
+                        onOpen = { onOpenGroup(group.workId) },
+                    )
+                }
+            }
+            else -> {
+                val entries = subtitlesOfWork(subtitles, openWorkId)
+                if (entries.isEmpty()) {
+                    Notice(ui, palette, "该作品还没有已上传的字幕。")
+                } else {
+                    LazyColumn(
+                        Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(bottom = 96.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(entries) { entry ->
+                            LocalSubtitleRow(
+                                ui = ui,
+                                palette = palette,
+                                entry = entry,
+                                workExists = entry.workId() in localWorkIds,
+                                onOpenWork = onOpenWork,
+                                onLocate = onLocate,
+                                onDelete = onDelete,
+                                onRename = onRename,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** v19：本地字幕一级列表的作品分组行（RJ + 标题、字幕数量、最近更新时间）。 */
+@Composable
+private fun SubtitleWorkGroupRow(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    group: SubtitleWorkGroup,
+    onOpen: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clip(palette.shape())
+            .background(Color(palette.background().toULong()))
+            .clickable { onOpen() }
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ui.text(
+            "字",
+            Modifier.width(28.dp),
+            palette.sub().copy(color = Color(palette.accent().toULong())),
+            currentComposer,
+        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            ui.text(
+                subtitleGroupLabel(group),
+                Modifier.fillMaxWidth(),
+                palette.main().copy(color = Color(palette.text().toULong())),
+                1,
+                1,
+                currentComposer,
+            )
+            ui.text(
+                "${group.count} 条字幕 · 最近 " + formatUploadTime(group.latestUploadedAt),
+                Modifier.fillMaxWidth(),
+                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                1,
+                1,
+                currentComposer,
+            )
+        }
+        ui.text(
+            "查看 ›",
+            Modifier,
+            palette.sub().copy(color = Color(palette.accent().toULong())),
+            currentComposer,
+        )
+    }
+}
+
+@Composable
+private fun LocalSubtitleRow(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    entry: AsmrSubtitleStore.LocalSubtitle,
+    workExists: Boolean,
+    onOpenWork: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+    onLocate: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+    onDelete: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+    onRename: (AsmrSubtitleStore.LocalSubtitle) -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(palette.shape())
+            .background(Color(palette.background().toULong()))
+            .onPointerEvent(PointerEventType.Press) { event ->
+                if (event.button == PointerButton.Secondary) {
+                    onRename(entry)
+                }
+            }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ui.text(
+                "字",
+                Modifier.width(28.dp),
+                palette.sub().copy(color = Color(palette.accent().toULong())),
+                currentComposer,
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 ui.text(
-                    localFileIcon(file),
-                    Modifier.width(32.dp),
-                    palette.sub().copy(color = Color(palette.accent().toULong())),
-                    currentComposer,
-                )
-                ui.text(
-                    file.title(),
-                    Modifier.weight(1f),
+                    entry.fileName(),
+                    Modifier.fillMaxWidth(),
                     palette.main().copy(color = Color(palette.text().toULong())),
                     1,
                     1,
                     currentComposer,
                 )
                 ui.text(
-                    localFileType(file) + " · " + formatSize(file.size()),
-                    Modifier,
-                    palette.sub().copy(color = Color(palette.secondary().toULong())),
+                    entry.workLabel() + if (workExists) "" else "（作品已删除）",
+                    Modifier.fillMaxWidth(),
+                    palette.sub().copy(
+                        color = Color(
+                            (if (workExists) {
+                                palette.secondary()
+                            } else {
+                                palette.accent()
+                            }).toULong()
+                        )
+                    ),
+                    1,
+                    1,
                     currentComposer,
                 )
-                ActionButton(ui, palette, "删除", onClick = { onDeleteFile(file) })
+                ui.text(
+                    "关联音频："
+                        + entry.audioTitle().ifBlank {
+                            if (entry.audioKey() == AsmrSubtitleStore.WORK_LEVEL_AUDIO) {
+                                "整部作品"
+                            } else {
+                                entry.audioKey()
+                            }
+                        }
+                        + " · " + formatSize(entry.size())
+                        + " · " + formatUploadTime(entry.uploadedAt()),
+                    Modifier.fillMaxWidth(),
+                    palette.sub().copy(color = Color(palette.secondary().toULong())),
+                    1,
+                    1,
+                    currentComposer,
+                )
             }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ActionButton(ui, palette, "查看作品", onClick = { onOpenWork(entry) })
+            ActionButton(ui, palette, "在文件夹中显示", onClick = { onLocate(entry) })
+            ActionButton(ui, palette, "重命名", onClick = { onRename(entry) })
+            ActionButton(ui, palette, "删除", onClick = { onDelete(entry) })
         }
     }
 }

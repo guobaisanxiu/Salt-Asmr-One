@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
+import javax.net.ssl.SSLException;
+
 import io.github.saltasmr.asmr.AsmrApi;
 import io.github.saltasmr.asmr.AsmrAudioFile;
 import io.github.saltasmr.asmr.AsmrDirNode;
@@ -39,6 +41,8 @@ import io.github.saltasmr.asmr.AsmrWork;
 import io.github.saltasmr.asmr.AsmrWorkDetail;
 import io.github.saltasmr.asmr.PlaylistMembership;
 import io.github.saltasmr.asmr.SearchFilter;
+import io.github.saltasmr.plugin.AsmrConfig;
+import io.github.saltasmr.plugin.AsmrHistoryStore;
 
 /**
  * 离线 HTTP 契约测试：用测试专用 {@code com.sun.net.httpserver} 起本地 HTTP 服务喂固定
@@ -86,6 +90,13 @@ public final class AsmrOfflineContractTest {
     private static final AtomicReference<String> cdnAccept = new AtomicReference<>();
 
     private static final AtomicInteger rangeDownloadRequests = new AtomicInteger();
+
+    /** v0.2.7 重试测试用的按路径计数器。 */
+    private static final AtomicInteger tracksRetryOnceHits = new AtomicInteger();
+    private static final AtomicInteger tracks500FirstHits = new AtomicInteger();
+    private static final AtomicInteger tracks500AlwaysHits = new AtomicInteger();
+    private static final AtomicInteger tracksBadJsonHits = new AtomicInteger();
+    private static final AtomicInteger flakyPngHits = new AtomicInteger();
 
     private static int apiPort;
     private static int cdnPort;
@@ -140,6 +151,7 @@ public final class AsmrOfflineContractTest {
             testDomainConfiguration();
             testDomainFailover();
             testDomainRequestFailover();
+            testRetryReliability();
             testDownloadTo();
             testClosedClient();
         } finally {
@@ -361,6 +373,71 @@ public final class AsmrOfflineContractTest {
             }
             if (path.equals("/api/tracks/999")) {
                 sendJson(exchange, 200, deepTracksJson());
+                return;
+            }
+            if (path.equals("/api/tracks/5001")) {
+                if (tracksRetryOnceHits.incrementAndGet() == 1) {
+                    // 先返回 200 头再提前断开响应体：客户端读到 EOF（应用层可重试），
+                    // 避免 JDK 对“未收到响应”的 GET 做内部透明重试而掩盖重试计数。
+                    exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+                    exchange.sendResponseHeaders(200, 100);
+                    OutputStream output = exchange.getResponseBody();
+                    try {
+                        output.write('[');
+                        output.flush();
+                    } catch (IOException ignored) {
+                        // 故意提前断开。
+                    } finally {
+                        try {
+                            output.close();
+                        } catch (IOException ignored) {
+                            // 故意提前断开。
+                        }
+                    }
+                    return;
+                }
+                sendJson(exchange, 200, tracksJson101());
+                return;
+            }
+            if (path.equals("/api/tracks/5002")) {
+                if (tracks500FirstHits.incrementAndGet() == 1) {
+                    sendJson(exchange, 500, "{\"error\":\"transient 500\"}");
+                    return;
+                }
+                sendJson(exchange, 200, tracksJson101());
+                return;
+            }
+            if (path.equals("/api/tracks/5003")) {
+                tracks500AlwaysHits.incrementAndGet();
+                sendJson(exchange, 500, "{\"error\":\"always 500\"}");
+                return;
+            }
+            if (path.equals("/api/tracks/7771")) {
+                tracksBadJsonHits.incrementAndGet();
+                sendRaw(exchange, 200, "application/json; charset=utf-8",
+                        "not-json".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            if (path.equals("/api/flaky.png")) {
+                if (flakyPngHits.incrementAndGet() == 1) {
+                    exchange.getResponseHeaders().set("Content-Type", "image/jpeg");
+                    exchange.sendResponseHeaders(200, 100);
+                    OutputStream output = exchange.getResponseBody();
+                    try {
+                        output.write(JPEG_BYTES, 0, 2);
+                        output.flush();
+                    } catch (IOException ignored) {
+                        // 故意提前断开。
+                    } finally {
+                        try {
+                            output.close();
+                        } catch (IOException ignored) {
+                            // 故意提前断开。
+                        }
+                    }
+                    return;
+                }
+                sendRaw(exchange, 200, "image/jpeg", JPEG_BYTES);
                 return;
             }
             if (path.equals("/api/redirect")) {
@@ -1420,6 +1497,152 @@ public final class AsmrOfflineContractTest {
         }
     }
 
+    private static void testRetryReliability() {
+        AsmrTestSupport.section("瞬态错误重试与 auto 域名回退（v0.2.7）");
+
+        // 1) 连接中断 → 重试 1 次成功 + 诊断
+        try (AsmrApi api = new AsmrApi(apiBase, AUTH_TOKEN, false, 5000)) {
+            int before = tracksRetryOnceHits.get();
+            AsmrWorkDetail detail = api.detail(5001);
+            AsmrTestSupport.checkEquals(before + 2, tracksRetryOnceHits.get(),
+                    "连接中断后重试成功（共 2 次请求）");
+            AsmrTestSupport.checkEquals(1, detail.audioFiles().size(), "重试成功后详情解析正常");
+            String diagnostics = api.lastDetailDiagnostics();
+            AsmrTestSupport.checkContains(diagnostics, "attempts=2", "诊断 attempts=2");
+            AsmrTestSupport.checkContains(diagnostics, "domain=", "诊断含 domain");
+            AsmrTestSupport.checkContains(diagnostics, "fallback=none", "无域名回退时 fallback=none");
+            AsmrTestSupport.check(!diagnostics.contains("http"), "诊断不含完整 URL");
+            AsmrTestSupport.check(!diagnostics.contains(AUTH_TOKEN), "诊断不含 token");
+            AtomicReference<String> sink = new AtomicReference<>();
+            api.setDiagnosticSink(sink::set);
+            tracksRetryOnceHits.set(0);
+            api.detail(5001);
+            AsmrTestSupport.check(sink.get() != null && sink.get().contains("attempts=2"),
+                    "诊断 sink 收到 messages");
+        } catch (Exception e) {
+            AsmrTestSupport.fail("连接中断重试失败", e.toString());
+        }
+
+        // 2) 5xx → 重试 1 次成功
+        try (AsmrApi api = new AsmrApi(apiBase, null, false, 5000)) {
+            int before = tracks500FirstHits.get();
+            api.detail(5002);
+            AsmrTestSupport.checkEquals(before + 2, tracks500FirstHits.get(),
+                    "5xx 后重试成功（共 2 次请求）");
+            AsmrTestSupport.checkContains(api.lastDetailDiagnostics(), "attempts=2", "5xx 诊断 attempts=2");
+        } catch (Exception e) {
+            AsmrTestSupport.fail("5xx 重试失败", e.toString());
+        }
+
+        // 3) 4xx 不重试（快速失败）
+        try (AsmrApi api = new AsmrApi(apiBase, null, false, 5000)) {
+            int before = apiRequestCount.get();
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.detail(404), "4xx 详情抛 AsmrException");
+            AsmrTestSupport.checkEquals(before + 1, apiRequestCount.get(), "4xx 只请求 1 次（不重试）");
+            if (thrown instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(404, exception.statusCode(), "4xx 状态码保留");
+            }
+            AsmrTestSupport.checkContains(api.lastDetailDiagnostics(), "attempts=1", "4xx 诊断 attempts=1");
+        } catch (Exception e) {
+            AsmrTestSupport.fail("4xx 快速失败路径失败", e.toString());
+        }
+
+        // 4) JSON 解析错误不重试（请求只有 1 次，解析在重试循环之外）
+        try (AsmrApi api = new AsmrApi(apiBase, null, false, 5000)) {
+            int before = tracksBadJsonHits.get();
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.detail(7771), "非 JSON 详情抛 AsmrException");
+            AsmrTestSupport.checkEquals(before + 1, tracksBadJsonHits.get(), "JSON 解析错误不重试");
+            if (thrown != null) {
+                AsmrTestSupport.checkContains(String.valueOf(thrown.getMessage()), "响应解析失败",
+                        "解析错误可读");
+            }
+        } catch (Exception e) {
+            AsmrTestSupport.fail("JSON 解析错误路径失败", e.toString());
+        }
+
+        // 5) TLS 握手失败（https 指向明文 HTTP fixture）→ 重试 2 次后放弃
+        try (AsmrApi tls = new AsmrApi("https://127.0.0.1:" + apiPort + "/api", null, false, 3000)) {
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> tls.detail(1683351), "握手失败抛 AsmrException");
+            AsmrTestSupport.checkContains(tls.lastDetailDiagnostics(), "attempts=3",
+                    "握手中断重试 2 次（总 3 次）");
+            AsmrTestSupport.check(causeChainContains(thrown, SSLException.class),
+                    "异常 cause 链包含 SSLException");
+        } catch (Exception e) {
+            AsmrTestSupport.fail("握手失败重试路径失败", e.toString());
+        }
+
+        // 6) auto 域名：当前域 3 次 5xx 后切下一候选域成功，结束保留原选择
+        AtomicInteger secondaryTracks = new AtomicInteger();
+        HttpServer secondary = null;
+        try {
+            secondary = startEphemeral(exchange -> {
+                try {
+                    if (exchange.getRequestURI().getPath().startsWith("/api/tracks/")) {
+                        secondaryTracks.incrementAndGet();
+                        sendJson(exchange, 200, tracksJson101());
+                    } else {
+                        sendJson(exchange, 200, worksJson(1, 1, 1));
+                    }
+                } catch (IOException ignored) {
+                    // 测试 fixture 静默收尾。
+                } finally {
+                    exchange.close();
+                }
+            });
+            String secondaryBase = "http://127.0.0.1:" + secondary.getAddress().getPort() + "/api";
+            String primaryDomain = apiOrigin.substring("http://".length());
+            try (AsmrApi api = new AsmrApi(AsmrApi.DEFAULT_BASE_URL, null, false, 1500)) {
+                api.setDomainCandidates(List.of(apiBase, secondaryBase));
+                int before = tracks500AlwaysHits.get();
+                AsmrWorkDetail detail = api.detail(5003);
+                AsmrTestSupport.checkEquals(1, detail.audioFiles().size(), "回退域名详情成功");
+                AsmrTestSupport.checkEquals(3, tracks500AlwaysHits.get() - before,
+                        "当前域最多 3 次尝试后回退");
+                AsmrTestSupport.checkEquals(1, secondaryTracks.get(), "下一候选域尝试 1 次");
+                AsmrTestSupport.checkContains(api.lastDetailDiagnostics(), "fallback=",
+                        "诊断含 fallback 域名");
+                AsmrTestSupport.checkContains(api.lastDetailDiagnostics(), "attempts=4",
+                        "诊断 attempts=4（3 次当前域 + 1 次回退）");
+                AsmrTestSupport.checkEquals(primaryDomain, api.currentDomain(),
+                        "请求结束恢复原域名选择");
+                AsmrTestSupport.check(api.isAutoDomain(), "仍为 auto 模式");
+            }
+        } catch (Exception e) {
+            AsmrTestSupport.fail("auto 域名回退失败", e.toString());
+        } finally {
+            if (secondary != null) secondary.stop(0);
+        }
+
+        // 7) fetchBytes：瞬态重试 1 次成功；4xx 不重试
+        try (AsmrApi api = new AsmrApi(apiBase, null, false, 5000)) {
+            int before = flakyPngHits.get();
+            byte[] bytes = api.fetchBytes(apiOrigin + "/api/flaky.png");
+            AsmrTestSupport.checkEquals(JPEG_BYTES.length, bytes.length, "fetchBytes 重试成功");
+            AsmrTestSupport.checkEquals(before + 2, flakyPngHits.get(), "fetchBytes 瞬态重试 1 次");
+            int requestsBefore = apiRequestCount.get();
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.fetchBytes(apiBase + "/download/notfound"), "fetchBytes 404 抛异常");
+            AsmrTestSupport.checkEquals(requestsBefore + 1, apiRequestCount.get(), "fetchBytes 4xx 不重试");
+            if (thrown instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(404, exception.statusCode(), "fetchBytes 4xx 状态码保留");
+            }
+        } catch (Exception e) {
+            AsmrTestSupport.fail("fetchBytes 重试路径失败", e.toString());
+        }
+    }
+
+    private static boolean causeChainContains(Throwable throwable, Class<?> type) {
+        Throwable current = throwable;
+        while (current != null) {
+            if (type.isInstance(current)) return true;
+            current = current.getCause();
+        }
+        return false;
+    }
+
     private static void testDownloadTo() throws Exception {
         AsmrTestSupport.section("文件下载 downloadTo");
         // 不写系统临时目录（宿主/沙箱可能 ACL 限制）：统一放项目 build 下。
@@ -1538,7 +1761,7 @@ public final class AsmrOfflineContractTest {
         }
     }
 
-    private static void testClosedClient() {
+    private static void testClosedClient() throws IOException, InterruptedException {
         AsmrTestSupport.section("关闭语义");
         AsmrApi api = new AsmrApi(apiBase, null, false, 5000);
         api.close();
@@ -1552,6 +1775,115 @@ public final class AsmrOfflineContractTest {
                 () -> api.fetchBytes(apiBase + "/cover/101.jpg"), "关闭后 fetchBytes 抛异常");
         api.close();
         AsmrTestSupport.check(api.isClosed(), "重复 close 安全");
+
+        // ------------------------------------------------------------------
+        // v21：历史浏览存储
+        // ------------------------------------------------------------------
+        AsmrTestSupport.section("v21 历史浏览存储");
+        Path historyDir = Files.createTempDirectory(Path.of("build"), "asmr-history-");
+        try {
+            Path historyFile = historyDir.resolve("history.json");
+            AsmrHistoryStore store = new AsmrHistoryStore(historyFile);
+            long now = System.currentTimeMillis();
+            store.record(new AsmrHistoryStore.Entry(101L, "RJ000001", "作品A", "社团A",
+                    "http://cover/a.jpg", "", false, now - 3000), 20);
+            store.record(new AsmrHistoryStore.Entry(102L, "RJ000002", "作品B", "社团B",
+                    "", "", true, now - 2000), 20);
+            AsmrTestSupport.checkEquals(2, store.list().size(), "记录两条");
+            AsmrTestSupport.checkEquals(102L, store.list().get(0).workId(), "最新记录在最前");
+            store.record(new AsmrHistoryStore.Entry(101L, "RJ000001", "作品A", "社团A",
+                    "http://cover/a.jpg", "", false, now), 20);
+            AsmrTestSupport.checkEquals(2, store.list().size(), "同 workId+local 去重");
+            AsmrTestSupport.checkEquals(101L, store.list().get(0).workId(), "去重后置顶");
+            for (int i = 0; i < 30; i++) {
+                store.record(new AsmrHistoryStore.Entry(200L + i, "RJ9" + i, "批量" + i, "",
+                        "", "", false, now + i), 10);
+            }
+            AsmrTestSupport.checkEquals(10, store.list().size(), "超限截断到 limit");
+            AsmrTestSupport.checkEquals(229L, store.list().get(0).workId(), "截断保留最新");
+            AsmrHistoryStore reloaded = new AsmrHistoryStore(historyFile);
+            AsmrTestSupport.checkEquals(10, reloaded.list().size(), "持久化重载");
+            AsmrTestSupport.checkEquals(229L, reloaded.list().get(0).workId(), "重载顺序保持");
+            AsmrTestSupport.check(Files.isRegularFile(historyFile), "history.json 已写盘");
+            AsmrTestSupport.check(reloaded.remove(229L, false), "remove 存在的条目返回 true");
+            AsmrTestSupport.checkEquals(9, reloaded.list().size(), "remove 后条目减少");
+            AsmrTestSupport.check(!reloaded.remove(229L, false), "remove 不存在返回 false");
+
+            Path disabledDir = Files.createTempDirectory(Path.of("build"), "asmr-history-off-");
+            try {
+                Path disabledFile = disabledDir.resolve("history.json");
+                AsmrHistoryStore disabled = new AsmrHistoryStore(disabledFile);
+                disabled.record(new AsmrHistoryStore.Entry(301L, "RJ000301", "关闭前", "",
+                        "", "", false, now), 20);
+                int beforeSize = disabled.list().size();
+                byte[] beforeBytes = Files.readAllBytes(disabledFile);
+                disabled.record(new AsmrHistoryStore.Entry(302L, "RJ000302", "关闭后", "",
+                        "", "", false, now + 1), 0);
+                AsmrTestSupport.checkEquals(beforeSize, disabled.list().size(),
+                        "limit=0 不新增记录");
+                AsmrTestSupport.check(!disabled.enabled(), "limit=0 enabled() 为 false");
+                AsmrTestSupport.check(Arrays.equals(beforeBytes,
+                                Files.readAllBytes(disabledFile)),
+                        "limit=0 record 不写盘");
+                disabled.record(new AsmrHistoryStore.Entry(303L, "RJ000303", "恢复", "",
+                        "", "", false, now + 2), 20);
+                AsmrTestSupport.checkEquals(2, disabled.list().size(), "limit 恢复后继续记录");
+                disabled.clear();
+                AsmrTestSupport.check(disabled.list().isEmpty(), "clear 后为空");
+            } finally {
+                deleteRecursively(disabledDir);
+            }
+
+            Path concurrentDir = Files.createTempDirectory(Path.of("build"), "asmr-history-concurrent-");
+            try {
+                AsmrHistoryStore concurrent = new AsmrHistoryStore(
+                        concurrentDir.resolve("history.json"));
+                ExecutorService pool = Executors.newFixedThreadPool(4);
+                try {
+                    AtomicInteger done = new AtomicInteger();
+                    for (int t = 0; t < 4; t++) {
+                        final int thread = t;
+                        pool.execute(() -> {
+                            for (int i = 0; i < 25; i++) {
+                                long id = 5000L + thread * 100L + i;
+                                concurrent.record(new AsmrHistoryStore.Entry(id,
+                                        "RJ" + id, "并发" + i, "", "", "",
+                                        i % 2 == 0, now + i), 100);
+                            }
+                            done.incrementAndGet();
+                        });
+                    }
+                    pool.shutdown();
+                    AsmrTestSupport.check(pool.awaitTermination(30,
+                                    java.util.concurrent.TimeUnit.SECONDS),
+                            "并发写入在超时内完成");
+                    AsmrTestSupport.checkEquals(4, done.get(), "四个线程全部完成");
+                    AsmrTestSupport.checkEquals(100, concurrent.list().size(),
+                            "并发后条目数受上限约束");
+                    AsmrHistoryStore concurrentReloaded = new AsmrHistoryStore(
+                            concurrentDir.resolve("history.json"));
+                    AsmrTestSupport.checkEquals(100, concurrentReloaded.list().size(),
+                            "并发写盘可重载");
+                } finally {
+                    pool.shutdownNow();
+                }
+            } finally {
+                deleteRecursively(concurrentDir);
+            }
+
+            AsmrTestSupport.checkEquals(20, AsmrConfig.normalizeHistoryLimit(null),
+                    "白名单 null→20");
+            AsmrTestSupport.checkEquals(20, AsmrConfig.normalizeHistoryLimit(37),
+                    "白名单非法→20");
+            AsmrTestSupport.checkEquals(0, AsmrConfig.normalizeHistoryLimit(0),
+                    "白名单 0=不记录");
+            AsmrTestSupport.checkEquals(200, AsmrConfig.normalizeHistoryLimit(200),
+                    "白名单 200 保留");
+            AsmrTestSupport.checkEquals(20, AsmrConfig.defaults().historyLimit(),
+                    "默认上限 20");
+        } finally {
+            deleteRecursively(historyDir);
+        }
     }
 
     // ------------------------------------------------------------------

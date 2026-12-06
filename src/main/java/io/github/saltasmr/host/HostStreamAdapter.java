@@ -46,10 +46,21 @@ public final class HostStreamAdapter implements StreamBinding {
         default void close() { }
     }
 
+    /** Native stream factory for downloaded local audio files (offline, no sockets). */
+    @FunctionalInterface
+    public interface LocalStreamFactory extends AutoCloseable {
+        Object create(java.nio.file.Path audioFile, int flags) throws Exception;
+
+        @Override
+        default void close() { }
+    }
+
     private final Map<String, URI> paths = new ConcurrentHashMap<>();
+    private final Map<String, java.nio.file.Path> localFiles = new ConcurrentHashMap<>();
     private final Map<Object, ReversibleInterceptorLists> attachments = new IdentityHashMap<>();
     private final BooleanSupplier authorized;
     private final StreamFactory factory;
+    private final LocalStreamFactory localStreams;
     private final Object interceptor;
     private final Method itemPath;
     private final Method box;
@@ -62,12 +73,22 @@ public final class HostStreamAdapter implements StreamBinding {
 
     public HostStreamAdapter(HostProbe.Result profile, BooleanSupplier authorized, StreamFactory factory)
             throws ReflectiveOperationException {
+        this(profile, authorized, factory, null);
+    }
+
+    /**
+     * @param localStreams factory for local-file streams; {@code null} uses the native
+     *                     {@link NativeLocalStreamFactory} (tests inject a fake to avoid BASS)
+     */
+    public HostStreamAdapter(HostProbe.Result profile, BooleanSupplier authorized, StreamFactory factory,
+                             LocalStreamFactory localStreams) throws ReflectiveOperationException {
         if (!Objects.requireNonNull(profile).matched() || profile.abi() == null) {
             throw new IllegalArgumentException("Host profile not verified");
         }
         this.authorized = Objects.requireNonNull(authorized, "authorized");
         this.factory = Objects.requireNonNull(factory, "factory");
         HostProbe.Abi abi = profile.abi();
+        this.localStreams = localStreams != null ? localStreams : new NativeLocalStreamFactory(abi.loader);
         this.engineClass = abi.engineClass;
         this.itemPath = abi.itemPath;
         Class<?> interceptorContract = abi.interceptorClass;
@@ -105,10 +126,12 @@ public final class HostStreamAdapter implements StreamBinding {
         if (path == null) return null;
         // Ownership is decided by the path, never by the media id: downloaded local tracks use
         // ids such as "saltasmr:local:<work>:<file>" but must fall through to the host's normal
-        // local-file loader. Only the private scheme, our registered cover paths and an explicit
-        // registration are intercepted.
+        // local-file loader. Only local bindings, the private scheme, our registered cover paths
+        // and an explicit registration are intercepted.
+        java.nio.file.Path localAudio = localFiles.get(path);
         boolean registered = paths.containsKey(path);
-        if (!registered && !path.startsWith(SCHEME_PREFIX) && !PlaybackCoverFile.isPath(path)) {
+        if (localAudio == null && !registered && !path.startsWith(SCHEME_PREFIX)
+                && !PlaybackCoverFile.isPath(path)) {
             // Not ours: let the host continue down its regular interceptor chain.
             return null;
         }
@@ -118,14 +141,19 @@ public final class HostStreamAdapter implements StreamBinding {
             if (closed || !permitted()) {
                 throw new SecurityException("Native stream adapter disabled");
             }
-            URI local = paths.get(path);
-            if (local == null) {
-                throw new IllegalStateException("Media lease unavailable");
-            }
             if ((long) args[2] != 0 || (long) args[3] != 0) {
                 throw new IllegalArgumentException("Subfile streams unsupported");
             }
-            raw = factory.create(local, (int) args[4], this::permitted);
+            if (localAudio != null) {
+                // Offline: native callbacks read the downloaded audio file directly (no sockets).
+                raw = localStreams.create(localAudio, (int) args[4]);
+            } else {
+                URI local = paths.get(path);
+                if (local == null) {
+                    throw new IllegalStateException("Media lease unavailable");
+                }
+                raw = factory.create(local, (int) args[4], this::permitted);
+            }
             if (!(raw instanceof Integer handle && handle != 0) && !resultFailure.isInstance(raw)) {
                 throw new IllegalStateException("Invalid native stream result");
             }
@@ -140,6 +168,36 @@ public final class HostStreamAdapter implements StreamBinding {
             raw = createFailure.invoke(null, new IllegalStateException("Native stream creation failed"));
         }
         return box.invoke(null, raw);
+    }
+
+    /**
+     * Maps one generated cover-FLAC path to the real downloaded audio file. The interceptor then
+     * serves the audio through local file callbacks while the host reads artwork from the FLAC.
+     */
+    public synchronized void registerLocalFile(String path, java.nio.file.Path audioFile) {
+        if (closed) throw new IllegalStateException("Stream adapter stopped");
+        if (path == null || audioFile == null || !audioFile.isAbsolute()
+                || !java.nio.file.Files.isRegularFile(audioFile)
+                || !(PlaybackCoverFile.isPath(path) || path.startsWith(SCHEME_PREFIX))) {
+            throw new IllegalArgumentException("Invalid local stream binding");
+        }
+        if (localFiles.putIfAbsent(path, audioFile) != null || paths.containsKey(path)) {
+            throw new IllegalStateException("Stream path already registered");
+        }
+    }
+
+    public synchronized void unregisterLocalFile(String path) {
+        if (path != null) localFiles.remove(path);
+    }
+
+    /** Test/diagnostics: whether a path is bound to a local audio file. */
+    public boolean hasLocalBinding(String path) {
+        return path != null && localFiles.containsKey(path);
+    }
+
+    /** Test/diagnostics: the local audio file bound to a path, or null. */
+    public java.nio.file.Path localBinding(String path) {
+        return path == null ? null : localFiles.get(path);
     }
 
     public synchronized void register(String path, URI localUri) {
@@ -223,6 +281,12 @@ public final class HostStreamAdapter implements StreamBinding {
     public synchronized void close() {
         if (closed) return;
         closed = true;
+        try {
+            localStreams.close();
+        } catch (RuntimeException ignored) {
+            // File handles are best effort; native handle ownership stays with the host.
+        }
+        localFiles.clear();
         factory.close();
         paths.clear();
         RuntimeException failure = null;

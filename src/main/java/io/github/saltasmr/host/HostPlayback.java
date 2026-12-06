@@ -10,6 +10,7 @@ package io.github.saltasmr.host;
 import com.xuncorp.spw.workshop.api.hook.HookRegistrar;
 import io.github.saltasmr.media.AsmrLocalTrack;
 import io.github.saltasmr.media.AsmrMedia;
+import io.github.saltasmr.nativeui.NativeUiLog;
 import io.github.saltasmr.playback.AsmrPlayback;
 import io.github.saltasmr.transport.LoopbackRangeServer;
 import io.github.saltasmr.transport.MediaLease;
@@ -65,6 +66,8 @@ public final class HostPlayback implements AsmrPlayback {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object lock = new Object();
     private List<Prepared> retained = new ArrayList<>();
+    /** Current local-playback resources (cover FLACs + local audio bindings), if any. */
+    private LocalPlaybackPlan localPlan;
 
     private HostPlayback(HostProbe.Result probe, BooleanSupplier permissionGranted,
                          LoopbackRangeServer transport, HostStreamAdapter adapter, HostEngineLink engineLink,
@@ -264,13 +267,17 @@ public final class HostPlayback implements AsmrPlayback {
             submitReplacement(items, startIndex);
             ScheduleCoverRefresh refresh = new ScheduleCoverRefresh(prepared.get(startIndex));
             List<Prepared> previous;
+            LocalPlaybackPlan previousLocal;
             synchronized (lock) {
                 if (closed.get()) throw new IllegalStateException("Playback closed");
                 previous = retained;
                 retained = prepared;
+                previousLocal = localPlan;
+                localPlan = null;
                 prepared = null;
             }
             releaseAll(previous);
+            if (previousLocal != null) previousLocal.close();
             refresh.schedule();
         } catch (Exception | LinkageError failure) {
             if (prepared != null) releaseAll(prepared);
@@ -332,18 +339,25 @@ public final class HostPlayback implements AsmrPlayback {
         requireActive();
         engineLink.ensureAttached();
         requireActive();
-        List<Object> items = LocalMediaItems.create(probe.mediaFactory(), local);
-        requireActive();
-        // Local files replace the native queue; previously retained online leases/cover files can
-        // be released because the host no longer references them.
-        List<Prepared> previous;
-        submitReplacement(items, startIndex);
-        synchronized (lock) {
-            if (closed.get()) throw new IllegalStateException("Playback closed");
-            previous = retained;
-            retained = List.of();
+        LocalPlaybackPlan plan = LocalPlaybackPlan.create(probe.mediaFactory(), adapter, local);
+        try {
+            requireActive();
+            submitReplacement(plan.items(), startIndex);
+            List<Prepared> previousOnline;
+            LocalPlaybackPlan previousLocal;
+            synchronized (lock) {
+                if (closed.get()) throw new IllegalStateException("Playback closed");
+                previousOnline = retained;
+                retained = List.of();
+                previousLocal = localPlan;
+                localPlan = plan;
+                plan = null;
+            }
+            releaseAll(previousOnline);
+            if (previousLocal != null) previousLocal.close();
+        } finally {
+            if (plan != null) plan.close();
         }
-        releaseAll(previous);
     }
 
     private void submitReplacement(List<Object> items, int startIndex) throws ReflectiveOperationException {
@@ -405,8 +419,12 @@ public final class HostPlayback implements AsmrPlayback {
             path = PATH_SCHEME + nonce;
         }
         try {
-            Object item = probe.mediaFactory().create(ID_PREFIX + media.key() + ":" + nonce,
+            String itemId = ID_PREFIX + media.key() + ":" + nonce;
+            Object item = probe.mediaFactory().create(itemId,
                     media.title(), media.artist(), media.album(), media.albumArtist(), path);
+            // 0.2.7 诊断版：只记 id / 是否 cover / 路径 scheme，不记完整本地路径与媒体 URL。
+            NativeUiLog.log("media: id=" + itemId + " cover=" + (cover != null ? "yes" : "no")
+                    + " pathScheme=" + (cover != null ? "cover-file" : "loopback"));
             adapter.register(path, local);
             return new Prepared(media, cover, path, local, item);
         } catch (Exception | LinkageError failure) {
@@ -513,11 +531,15 @@ public final class HostPlayback implements AsmrPlayback {
         permissionWatcher.shutdownNow();
         coverTimers.shutdownNow();
         List<Prepared> pending;
+        LocalPlaybackPlan pendingLocal;
         synchronized (lock) {
             pending = retained;
             retained = List.of();
+            pendingLocal = localPlan;
+            localPlan = null;
         }
         releaseAll(pending);
+        if (pendingLocal != null) pendingLocal.close();
         try {
             if (startBindings != null) startBindings.close();
         } finally {

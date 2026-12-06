@@ -29,72 +29,83 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.net.URI;
 import javax.swing.JFileChooser;
 import javax.swing.SwingUtilities;
+import javax.swing.filechooser.FileNameExtensionFilter;
 
 /** v6：下载目录选择、文件名清洗、顺序下载任务与系统默认应用打开。 */
 public final class AsmrDownloads {
 
     private static final int MAX_NAME_LENGTH = 160;
 
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "asmr-one-download");
-        thread.setDaemon(true);
-        return thread;
-    });
-
     private AsmrDownloads() {
     }
 
-    /** 顺序下载任务：状态全部是 volatile，UI 轮询即可（避免跨线程写 Compose 状态）。 */
+    /**
+     * v18：并行下载任务。文件按并发度分给多个 daemon 线程下载，每个线程持有自己的
+     * {@link FileProgress}；UI 通过 {@link #activeFiles()} 读取最多 concurrency 条
+     * 「当前文件」进度条（全部字段 volatile，轮询安全）。
+     */
     public static final class Job {
         private final AtomicBoolean cancelled = new AtomicBoolean();
-        private volatile Thread workerThread;
-        private volatile int total;
-        private volatile int completed;
-        private volatile int failed;
-        private volatile boolean finished;
-        private volatile String currentName = "";
-        private volatile long currentDownloaded;
-        private volatile long currentTotal = -1L;
+        private final AtomicInteger total = new AtomicInteger();
+        private final AtomicInteger completed = new AtomicInteger();
+        private final AtomicInteger failed = new AtomicInteger();
+        private final AtomicInteger nextIndex = new AtomicInteger();
+        private final AtomicInteger activeWorkers = new AtomicInteger();
+        private final AtomicBoolean finished = new AtomicBoolean();
+        private final List<Thread> workers = new CopyOnWriteArrayList<>();
+        private final List<FileProgress> activeFiles = new CopyOnWriteArrayList<>();
         private final List<String> failedNames = new ArrayList<>();
         /** v6：成功保存的文件（AsmrLocalStore.fileKey → 本地路径），供 work.json 元数据使用。 */
         private final Map<String, Path> savedPaths = new ConcurrentHashMap<>();
 
         public int total() {
-            return total;
+            return total.get();
         }
 
         public int completed() {
-            return completed;
+            return completed.get();
         }
 
         public int failed() {
-            return failed;
+            return failed.get();
         }
 
         public boolean finished() {
-            return finished;
+            return finished.get();
         }
 
         public boolean cancelled() {
             return cancelled.get();
         }
 
+        /** v18：当前正在并行下载的文件（最多 = 任务创建时的并发度，按开始顺序）。 */
+        public List<FileProgress> activeFiles() {
+            return List.copyOf(activeFiles);
+        }
+
+        /** v18：尚未开始下载的文件数（排队文件）。 */
+        public int queuedFiles() {
+            return Math.max(0, total.get() - completed.get() - activeFiles.size());
+        }
+
+        /** 兼容旧字段：当前（第一个并行）文件名。 */
         public String currentName() {
-            return currentName;
+            List<FileProgress> files = activeFiles;
+            return files.isEmpty() ? "" : files.get(0).name();
         }
 
         public long currentDownloaded() {
-            return currentDownloaded;
+            List<FileProgress> files = activeFiles;
+            return files.isEmpty() ? 0L : files.get(0).downloaded();
         }
 
         public long currentTotal() {
-            return currentTotal;
+            List<FileProgress> files = activeFiles;
+            return files.isEmpty() ? -1L : files.get(0).total();
         }
 
         public synchronized List<String> failedNames() {
@@ -106,32 +117,146 @@ public final class AsmrDownloads {
             return Map.copyOf(savedPaths);
         }
 
-        /** 取消：停止后续文件并中断当前连接（AsmrApi 支持 interrupt 取消）。 */
+        /** 取消：不再领新文件，并中断所有下载线程（AsmrApi 支持 interrupt 取消）。 */
         public void cancel() {
             cancelled.set(true);
-            Thread running = workerThread;
-            if (running != null) {
-                running.interrupt();
+            for (Thread worker : workers) {
+                try {
+                    worker.interrupt();
+                } catch (Throwable ignored) {
+                    // 忽略中断异常。
+                }
             }
         }
 
         /** 人类可读进度：已下载/总数、失败数、当前文件与百分比。 */
         public String statusText() {
             StringBuilder text = new StringBuilder();
-            text.append("下载 ").append(completed).append('/').append(total);
-            if (failed > 0) {
-                text.append("，失败 ").append(failed);
+            text.append("下载 ").append(completed.get()).append('/').append(total.get());
+            if (failed.get() > 0) {
+                text.append("，失败 ").append(failed.get());
             }
-            if (currentName != null && !currentName.isBlank() && !finished) {
-                text.append(" · ").append(currentName);
-                if (currentTotal > 0L) {
-                    text.append(" (").append(currentDownloaded * 100L / currentTotal).append("%)");
+            String name = currentName();
+            if (!name.isBlank() && !finished.get()) {
+                text.append(" · ").append(name);
+                long currentTotalBytes = currentTotal();
+                if (currentTotalBytes > 0L) {
+                    text.append(" (").append(currentDownloaded() * 100L / currentTotalBytes).append("%)");
                 }
             }
-            if (finished) {
+            if (finished.get()) {
                 text.append(cancelled() ? " · 已取消" : " · 完成");
             }
             return text.toString();
+        }
+
+        private void runWorker(AsmrService service, List<FileEntry> files, Path root) {
+            try {
+                while (!cancelled.get()) {
+                    int index = nextIndex.getAndIncrement();
+                    if (index >= files.size()) {
+                        break;
+                    }
+                    FileEntry file = files.get(index);
+                    String display = file == null ? "" : file.title();
+                    FileProgress progress = new FileProgress(index, display);
+                    activeFiles.add(progress);
+                    try {
+                        String url = service.downloadUrlOf(file);
+                        if (url == null || url.isBlank()) {
+                            recordFailure(display);
+                        } else {
+                            Path target = resolveTarget(root, file);
+                            service.downloadTo(url, target, (downloaded, bytesTotal) -> {
+                                if (cancelled.get()) {
+                                    throw new CancellationException("下载已取消");
+                                }
+                                progress.update(downloaded, bytesTotal);
+                            });
+                            savedPaths.put(AsmrLocalStore.fileKey(file), target.toAbsolutePath());
+                        }
+                    } catch (CancellationException cancelledDownload) {
+                        break;
+                    } catch (Throwable failure) {
+                        if (cancelled.get()) {
+                            break;
+                        }
+                        recordFailure(display);
+                    } finally {
+                        activeFiles.remove(progress);
+                        completed.incrementAndGet();
+                    }
+                    if (cancelled.get()) {
+                        break;
+                    }
+                }
+            } finally {
+                if (activeWorkers.decrementAndGet() == 0) {
+                    finished.set(true);
+                    activeFiles.clear();
+                }
+            }
+        }
+
+        private void recordFailure(String name) {
+            failed.incrementAndGet();
+            synchronized (this) {
+                if (failedNames.size() < 8) {
+                    failedNames.add(name);
+                }
+            }
+        }
+    }
+
+    /** v18：单文件并行下载进度（字段 volatile，UI 轮询读取）。 */
+    public static final class FileProgress {
+        private final int index;
+        private final String name;
+        private volatile long downloaded;
+        private volatile long total = -1L;
+
+        FileProgress(int index, String name) {
+            this.index = index;
+            this.name = name == null ? "" : name;
+        }
+
+        public int index() {
+            return index;
+        }
+
+        /** 1 基文件序号（显示「第 N 个」用）。 */
+        public int number() {
+            return index + 1;
+        }
+
+        public String name() {
+            return name;
+        }
+
+        public long downloaded() {
+            return downloaded;
+        }
+
+        public long total() {
+            return total;
+        }
+
+        /** 当前文件进度 0..1；大小未知时返回 0。 */
+        public float fraction() {
+            long bytesTotal = total;
+            if (bytesTotal <= 0L) {
+                return 0f;
+            }
+            return (float) Math.max(0f, Math.min(1f, (double) downloaded / (double) bytesTotal));
+        }
+
+        void update(long currentDownloaded, long currentTotal) {
+            if (currentDownloaded >= 0L) {
+                downloaded = currentDownloaded;
+            }
+            if (currentTotal >= 0L) {
+                total = currentTotal;
+            }
         }
     }
 
@@ -171,6 +296,109 @@ public final class AsmrDownloads {
             return null;
         }
         return chosen[0];
+    }
+
+    /**
+     * v19：多选本地字幕文件（EDT 上的原生 JFileChooser，.vtt/.lrc/.txt 可一次选多个）。
+     *
+     * @return 选中的文件列表；取消/无头/失败返回空列表
+     */
+    public static List<Path> chooseSubtitleFiles(String initialDir) {
+        if (GraphicsEnvironment.isHeadless()) {
+            return List.of();
+        }
+        final List<Path> chosen = new ArrayList<>();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                JFileChooser chooser = new JFileChooser();
+                chooser.setFileSelectionMode(JFileChooser.FILES_ONLY);
+                chooser.setMultiSelectionEnabled(true);
+                chooser.setDialogTitle("选择字幕文件（可多选：.vtt / .lrc / .txt）");
+                chooser.setFileFilter(new FileNameExtensionFilter(
+                        "字幕文件 (*.vtt, *.lrc, *.txt)", "vtt", "lrc", "txt"));
+                if (initialDir != null && !initialDir.isBlank()) {
+                    try {
+                        File initial = new File(initialDir);
+                        if (initial.isDirectory()) {
+                            chooser.setCurrentDirectory(initial);
+                        }
+                    } catch (RuntimeException ignored) {
+                        // 初始目录非法时用系统默认。
+                    }
+                }
+                if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+                    File[] selected = chooser.getSelectedFiles();
+                    if (selected != null) {
+                        for (File file : selected) {
+                            if (file != null) {
+                                chosen.add(file.toPath());
+                            }
+                        }
+                    }
+                }
+            });
+        } catch (Throwable failure) {
+            return List.of();
+        }
+        return chosen;
+    }
+
+    /**
+     * v18/v19：选择单个本地字幕文件（兼容旧调用；内部使用多选版本）。
+     *
+     * @return 选中的文件；取消/无头/失败返回 {@code null}
+     */
+    public static Path chooseSubtitleFile(String initialDir) {
+        List<Path> files = chooseSubtitleFiles(initialDir);
+        return files.isEmpty() ? null : files.get(0);
+    }
+
+    /**
+     * v18：在 Windows 资源管理器中定位文件/目录（{@code explorer /select,<path>}）。
+     * 失败时回退为打开所在目录。
+     */
+    public static boolean revealInExplorer(Path path) {
+        if (path == null) {
+            return false;
+        }
+        try {
+            Path absolute = path.toAbsolutePath().normalize();
+            Path target = Files.exists(absolute)
+                    ? absolute
+                    : (absolute.getParent() != null ? absolute.getParent() : absolute);
+            ProcessBuilder builder = new ProcessBuilder(
+                    "explorer.exe", "/select," + target.toAbsolutePath());
+            builder.redirectErrorStream(true);
+            builder.start();
+            return true;
+        } catch (Throwable failure) {
+            try {
+                Path parent = path.toAbsolutePath().normalize().getParent();
+                return parent != null && openFile(parent);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    /** v18：用系统默认浏览器打开 http(s) 链接；没有 Desktop 时返回 false。 */
+    public static boolean browseUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        try {
+            if (!Desktop.isDesktopSupported()) {
+                return false;
+            }
+            Desktop desktop = Desktop.getDesktop();
+            if (desktop == null || !desktop.isSupported(Desktop.Action.BROWSE)) {
+                return false;
+            }
+            desktop.browse(URI.create(url.trim()));
+            return true;
+        } catch (Throwable failure) {
+            return false;
+        }
     }
 
     /** 清洗 Windows/通用非法字符，保留扩展名；空标题回退「未命名」。 */
@@ -306,71 +534,36 @@ public final class AsmrDownloads {
     }
 
     /**
-     * 后台顺序下载一组文件（daemon 线程，可取消）。
+     * v18：按并发度并行下载一组文件（同一作品的文件级并行；daemon 线程，可取消）。
      *
-     * @param service 下载能力提供者
-     * @param files   待下载文件（含 folder/title/downloadUrl）
-     * @param root    目标根目录
+     * @param service     下载能力提供者
+     * @param files       待下载文件（含 folder/title/downloadUrl）
+     * @param root        目标根目录
+     * @param concurrency 并行文件数（1..5）
      */
-    public static Job start(AsmrService service, List<FileEntry> files, Path root) {
+    public static Job start(AsmrService service, List<FileEntry> files, Path root, int concurrency) {
         Job job = new Job();
-        if (service == null || files == null || root == null) {
-            job.finished = true;
+        if (service == null || files == null || root == null || files.isEmpty()) {
+            job.finished.set(true);
             return job;
         }
-        job.total = files.size();
-        Thread downloadThread = new Thread(() -> {
-            try {
-                for (int index = 0; index < files.size(); index++) {
-                    if (job.cancelled()) {
-                        break;
-                    }
-                    FileEntry file = files.get(index);
-                    String url = service.downloadUrlOf(file);
-                    String display = file == null ? "" : file.title();
-                    job.currentName = display;
-                    job.currentDownloaded = 0L;
-                    job.currentTotal = -1L;
-                    if (url == null || url.isBlank()) {
-                        recordFailure(job, display);
-                        job.completed = index + 1;
-                        continue;
-                    }
-                    Path target = resolveTarget(root, file);
-                    try {
-                        service.downloadTo(url, target, (downloaded, total) -> {
-                            if (job.cancelled()) {
-                                throw new CancellationException("下载已取消");
-                            }
-                            job.currentDownloaded = downloaded;
-                            job.currentTotal = total;
-                        });
-                        job.completed = index + 1;
-                        job.savedPaths.put(AsmrLocalStore.fileKey(file), target.toAbsolutePath());
-                    } catch (CancellationException cancelled) {
-                        break;
-                    } catch (Throwable failure) {
-                        recordFailure(job, display);
-                        job.completed = index + 1;
-                    }
-                }
-            } finally {
-                job.finished = true;
-                job.currentName = "";
-            }
-        }, "asmr-one-download-" + System.nanoTime());
-        downloadThread.setDaemon(true);
-        job.workerThread = downloadThread;
-        downloadThread.start();
+        List<FileEntry> snapshot = new ArrayList<>(files);
+        job.total.set(snapshot.size());
+        int workers = Math.max(1, Math.min(Math.max(1, concurrency), snapshot.size()));
+        job.activeWorkers.set(workers);
+        for (int index = 0; index < workers; index++) {
+            Thread thread = new Thread(() -> job.runWorker(service, snapshot, root),
+                    "asmr-one-download-" + System.nanoTime());
+            thread.setDaemon(true);
+            job.workers.add(thread);
+            thread.start();
+        }
         return job;
     }
-    private static void recordFailure(Job job, String name) {
-        job.failed++;
-        synchronized (job) {
-            if (job.failedNames.size() < 8) {
-                job.failedNames.add(name);
-            }
-        }
+
+    /** 兼容旧调用：默认并发 3。 */
+    public static Job start(AsmrService service, List<FileEntry> files, Path root) {
+        return start(service, files, root, 3);
     }
 
     private static String humanSize(long bytes) {
@@ -423,7 +616,7 @@ public final class AsmrDownloads {
         private final String label;
         private final long workId;
         private final AsmrWork work;
-        private final List<FileEntry> files;
+        private volatile List<FileEntry> files;
         private final Path base;
         private final Path root;
         private final byte[] cover;
@@ -443,6 +636,16 @@ public final class AsmrDownloads {
             this.cover = cover;
         }
 
+        /** v18：把新文件并入尚未开始的排队任务（同一作品多次提交/单文件点选不再拆成多行）。 */
+        synchronized void appendFiles(List<FileEntry> more) {
+            if (more == null || more.isEmpty()) {
+                return;
+            }
+            List<FileEntry> merged = new ArrayList<>(files);
+            merged.addAll(more);
+            files = List.copyOf(merged);
+        }
+
         public int id() { return id; }
         public String label() { return label; }
         public long workId() { return workId; }
@@ -457,17 +660,32 @@ public final class AsmrDownloads {
         public int failedCount() { return job == null ? 0 : job.failed(); }
         public boolean cancelled() { return job != null && job.cancelled(); }
 
-        /** 当前文件百分比（0..1）；未知返回 0。 */
-        public float fileFraction() {
+        /** v18：当前正在并行下载的文件（每项一条文件级进度条）。 */
+        public List<FileProgress> activeFiles() {
             Job current = job;
-            if (current == null || current.currentTotal() <= 0L) {
-                return 0f;
-            }
-            return (float) ((double) current.currentDownloaded()
-                    / (double) current.currentTotal());
+            return current == null ? List.of() : current.activeFiles();
         }
 
-        public String currentName() { return job == null ? "" : job.currentName(); }
+        /** v18：尚未开始下载的文件数（排队文件）。 */
+        public int queuedFiles() {
+            Job current = job;
+            return current == null ? files.size() : current.queuedFiles();
+        }
+
+        /** 当前（第一个并行）文件百分比（0..1）；未知返回 0。 */
+        public float fileFraction() {
+            Job current = job;
+            if (current == null) {
+                return 0f;
+            }
+            List<FileProgress> active = current.activeFiles();
+            return active.isEmpty() ? 0f : active.get(0).fraction();
+        }
+
+        public String currentName() {
+            Job current = job;
+            return current == null ? "" : current.currentName();
+        }
 
         /** v13.1：当前文件已下载字节 / 总字节（未知时为 -1）/ 可读文本。 */
         public long currentDownloaded() {
@@ -516,7 +734,12 @@ public final class AsmrDownloads {
 
     /** 全局下载任务管理器（每个插件实例一个；daemon 线程调度）。 */
     public static final class Manager implements AutoCloseable {
-        private volatile int maxActive = 3;
+        /**
+         * v18：同一时刻只放行一个作品（同一作品合并成一张卡片）；
+         * 并发数改为「同一作品内并行下载的文件数」，见 {@link #setConcurrency(int)}。
+         */
+        private static final int MAX_ACTIVE_WORKS = 1;
+        private volatile int fileConcurrency = 3;
 
         private final AsmrService service;
         private final List<Task> tasks = new CopyOnWriteArrayList<>();
@@ -525,12 +748,12 @@ public final class AsmrDownloads {
         private final Thread worker;
         private volatile boolean closed;
 
-        /** v12：并发上限（1..5；已运行任务不中断，只影响排队放行）。 */
+        /** v18：并行下载的文件数（1..5；运行中的任务不会被打断，只影响之后启动的任务）。 */
         public void setConcurrency(int value) {
             int applied = Math.max(1, Math.min(5, value));
-            if (applied != maxActive) {
-                maxActive = applied;
-                NativeUiLog.log("download: concurrency=" + applied);
+            if (applied != fileConcurrency) {
+                fileConcurrency = applied;
+                NativeUiLog.log("download: fileConcurrency=" + applied);
             }
         }
 
@@ -539,8 +762,9 @@ public final class AsmrDownloads {
             this.worker = new Thread(this::loop, "asmr-one-download-mgr");
             this.worker.setDaemon(true);
             this.worker.start();
-            // v16：启动日志（真机排查“并发没生效”时确认 maxActive）。
-            NativeUiLog.log("download: manager ready (maxActive=" + maxActive
+            // v16/v18：启动日志（真机排查「并发没生效」时确认并行的文件数）。
+            NativeUiLog.log("download: manager ready (fileConcurrency=" + fileConcurrency
+                    + ", activeWorks=" + MAX_ACTIVE_WORKS
                     + ", workerAlive=" + worker.isAlive() + ")");
         }
 
@@ -555,6 +779,18 @@ public final class AsmrDownloads {
                 return null;
             }
             long workId = work == null ? 0L : work.id();
+
+            // v18：同一作品已有「未开始」的排队任务时，把新文件并入该任务（卡片保持一条）。
+            if (workId > 0L) {
+                for (Task existing : tasks) {
+                    if (!existing.running && !existing.finished() && existing.workId == workId) {
+                        existing.appendFiles(files);
+                        NativeUiLog.log("download: merge into queued #" + existing.id
+                                + " \"" + existing.label + "\" files=" + existing.files.size());
+                        return existing;
+                    }
+                }
+            }
 
             Path root = workRoot(base, workId, work == null ? "" : work.title());
             Task task = new Task(sequence.incrementAndGet(),
@@ -615,9 +851,9 @@ public final class AsmrDownloads {
             tasks.removeIf(Task::finished);
         }
 
-        /** v15：当前并发上限（供 UI 限制并行进度条数量）。 */
+        /** v18：同一作品内并行下载的文件数（供 UI 决定每张卡片画几条文件级进度条）。 */
         public int concurrency() {
-            return maxActive;
+            return fileConcurrency;
         }
 
         public int activeCount() {
@@ -677,16 +913,17 @@ public final class AsmrDownloads {
 
         private synchronized void startQueued() {
             int active = activeCount();
-            while (active < maxActive && !queue.isEmpty() && !closed) {
+            while (active < MAX_ACTIVE_WORKS && !queue.isEmpty() && !closed) {
                 Task task = queue.poll();
                 if (task == null) {
                     break;
                 }
                 task.running = true;
-                task.job = start(service, task.files, task.root);
+                task.job = start(service, task.files, task.root, fileConcurrency);
                 active++;
                 NativeUiLog.log("download: start #" + task.id + " \"" + task.label
-                        + "\" slot=" + active + "/" + maxActive
+                        + "\" activeWorks=" + active + "/" + MAX_ACTIVE_WORKS
+                        + " fileConcurrency=" + fileConcurrency
                         + " files=" + task.files.size() + ", queuedLeft=" + queue.size());
             }
         }

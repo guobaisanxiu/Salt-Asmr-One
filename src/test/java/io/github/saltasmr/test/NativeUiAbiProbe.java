@@ -743,6 +743,34 @@ public final class NativeUiAbiProbe {
             check("v5.state.current-playback-work",
                     method(uiState, "currentPlaybackWorkId") != null,
                     "long currentPlaybackWorkId()");
+            // v20：返回当前播放——宿主当前媒体 id 反解优先，lastPlayed 只作兜底（本地播放不再返回旧在线作品）。
+            Method parseMediaId = method(uiState, "parseAsmrMediaId", String.class);
+            check("v20.parse-media-id.local",
+                    invokeLong(parseMediaId, "saltasmr:local:200:0") == 200L,
+                    "saltasmr:local:200:0 -> 200");
+            check("v20.parse-media-id.online",
+                    invokeLong(parseMediaId, "saltasmr:asmr:100:5:abc") == 100L,
+                    "saltasmr:asmr:100:5:abc -> 100");
+            check("v20.parse-media-id.legacy",
+                    invokeLong(parseMediaId, "asmr:100:5") == 100L,
+                    "asmr:100:5 -> 100");
+            Method resolvePlayback = method(uiState, "resolvePlaybackWorkId",
+                    String.class, String.class, long.class, boolean.class);
+            check("v20.resolve.host-local-first",
+                    invokeLong(resolvePlayback, "saltasmr:local:200:0", null, 100L, false) == 200L,
+                    "host local:200 + lastPlayed=100 -> 200");
+            check("v20.resolve.host-online",
+                    invokeLong(resolvePlayback, "saltasmr:asmr:100:5:abc", null, 0L, false) == 100L,
+                    "host online id -> 100");
+            check("v20.resolve.fallback-last-played",
+                    invokeLong(resolvePlayback, null, null, 100L, false) == 100L,
+                    "no host item + lastPlayed=100 -> 100");
+            check("v20.resolve.fallback-local-record",
+                    invokeLong(resolvePlayback, null, null, 200L, true) == 200L,
+                    "local record=200 beats old online=100");
+            check("v20.resolve.media-path",
+                    invokeLong(resolvePlayback, null, "saltasmr://media/x", 100L, false) == 100L,
+                    "saltasmr://media path + lastPlayed -> 100");
             check("v5.state.work-request", method(uiState, "requestWork", long.class) != null
                             && method(uiState, "consumeRequestedWork") != null,
                     "requestWork/consumeRequestedWork");
@@ -756,6 +784,12 @@ public final class NativeUiAbiProbe {
                     "void resetClient()");
             check("v5.service.last-played-work", method(serviceClass, "lastPlayedWorkId") != null,
                     "long lastPlayedWorkId()");
+            check("v20.service.last-played-local",
+                    method(serviceClass, "lastPlayedLocal") != null,
+                    "boolean lastPlayedLocal()");
+            check("v20.service.record-local-playback",
+                    method(serviceClass, "recordLocalPlayback", long.class) != null,
+                    "void recordLocalPlayback(long)");
         }
         Class<?> configType = loadClass(loader, "io.github.saltasmr.plugin.AsmrConfig");
         check("v5.config.domain", method(configType, "domain") != null, "AsmrConfig.domain()");
@@ -833,6 +867,46 @@ public final class NativeUiAbiProbe {
                         && method(downloads, "chooseDirectory", String.class) != null
                         && loadClass(loader, "io.github.saltasmr.plugin.AsmrDownloads$Job") != null,
                 "AsmrDownloads start/chooseDirectory/Job");
+        // v21：历史浏览存储/配置/门面（limit=0 = 不记录）。
+        Class<?> historyStore = loadClass(loader, "io.github.saltasmr.plugin.AsmrHistoryStore");
+        check("v21.history-store", historyStore != null
+                        && method(historyStore, "record",
+                        loadClass(loader, "io.github.saltasmr.plugin.AsmrHistoryStore$Entry"),
+                        int.class) != null
+                        && method(historyStore, "list") != null
+                        && method(historyStore, "clear") != null
+                        && method(historyStore, "remove", long.class, boolean.class) != null
+                        && method(historyStore, "limit", int.class) != null
+                        && method(historyStore, "trim") != null,
+                "AsmrHistoryStore record/list/clear/remove/limit/trim");
+        check("v21.history-entry", loadClass(loader,
+                        "io.github.saltasmr.plugin.AsmrHistoryStore$Entry") != null,
+                "AsmrHistoryStore.Entry record");
+        if (uiState != null) {
+            check("v21.state.history", method(uiState, "historyEntries") != null
+                            && method(uiState, "recordHistory", long.class, String.class,
+                            String.class, String.class, String.class, String.class,
+                            boolean.class) != null
+                            && method(uiState, "clearHistory") != null
+                            && method(uiState, "removeHistory", long.class, boolean.class) != null
+                            && method(uiState, "historyLimit") != null,
+                    "historyEntries/recordHistory/clearHistory/removeHistory/historyLimit");
+        }
+        if (serviceClass != null) {
+            check("v21.service.history", method(serviceClass, "history") != null
+                            && method(serviceClass, "historyLimit") != null,
+                    "history()/historyLimit()");
+        }
+        check("v21.config.history-limit", method(loadClass(loader,
+                        "io.github.saltasmr.plugin.AsmrConfig"), "historyLimit") != null,
+                "AsmrConfig.historyLimit()");
+        check("v21.config.history-file", method(loadClass(loader,
+                        "io.github.saltasmr.plugin.AsmrConfig"), "historyFile") != null,
+                "AsmrConfig.historyFile()");
+        check("v21.preference.history", preferenceJson != null
+                        && preferenceJson.contains("ui.historyLimit")
+                        && preferenceJson.contains("不记录"),
+                "preference_config contains ui.historyLimit/不记录");
         check("v6.plugin.clear-cache", method(loadClass(loader,
                         "io.github.saltasmr.plugin.AsmrPlugin"), "clearCache") != null,
                 "AsmrPlugin.clearCache()");
@@ -1057,6 +1131,19 @@ public final class NativeUiAbiProbe {
             return owner.getConstructor(parameters);
         } catch (NoSuchMethodException missing) {
             return null;
+        }
+    }
+
+    /** v20：反射调用 static long 方法（失败返回 Long.MIN_VALUE，便于断言失败而非崩溃）。 */
+    private static long invokeLong(Method method, Object... args) {
+        if (method == null) {
+            return Long.MIN_VALUE;
+        }
+        try {
+            Object value = method.invoke(null, args);
+            return value instanceof Number number ? number.longValue() : Long.MIN_VALUE;
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            return Long.MIN_VALUE;
         }
     }
 

@@ -1,6 +1,7 @@
 package io.github.saltasmr.asmr;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -9,6 +10,7 @@ import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ProxySelector;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
@@ -27,7 +29,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
+
+import javax.net.ssl.SSLException;
 
 /**
  * ASMR.ONE 公开 API 客户端（{@code https://api.asmr.one/api}）。
@@ -82,6 +87,15 @@ public final class AsmrApi implements AutoCloseable {
 
     /** 系统保留歌单名前缀（LIKED / MARKED），不允许创建/删除。 */
     public static final String SYSTEM_PLAYLIST_PREFIX = "__SYS_PLAYLIST_";
+
+    /** detail 请求在当前域的最大尝试次数：首发 + 2 次瞬态重试。 */
+    private static final int DETAIL_MAX_ATTEMPTS = 3;
+
+    /** detail 重试间隔（对应第 1、2 次重试）。 */
+    private static final long[] DETAIL_RETRY_DELAYS_MS = {300L, 800L};
+
+    /** fetchBytes 瞬态错误重试 1 次前的短 backoff。 */
+    private static final long FETCH_BYTES_RETRY_DELAY_MS = 250L;
 
     /** Windows 系统代理设置的注册表位置（HKCU 下 Internet Settings）。 */
     private static final String WINDOWS_INTERNET_SETTINGS_KEY =
@@ -160,6 +174,11 @@ public final class AsmrApi implements AutoCloseable {
 
     private volatile String token;
     private volatile boolean closed;
+
+    /** 可选诊断输出（如插件 logger）；消息只含 attempts/域名，不含 token、URL、请求体。 */
+    private volatile Consumer<String> diagnosticSink;
+    /** 最近一次 detail 的诊断串：{@code detail attempts=N domain=... fallback=...}。 */
+    private volatile String lastDetailDiagnostics = "";
 
     /** 显式代理覆盖（host:port）；非 null 时优先级最高，覆盖 systemProxy 设置。 */
     private volatile Proxy proxyOverride;
@@ -758,15 +777,23 @@ public final class AsmrApi implements AutoCloseable {
         return MARK_PROGRESSES.contains(normalized) ? normalized : null;
     }
 
-    /** 作品详情：拉取 {@code /tracks/{id}?v=1} 并把目录树拍平成音频 / 文本文件。 */
+    /**
+     * 作品详情：拉取 {@code /tracks/{id}?v=1} 并把目录树拍平成音频 / 文本文件。
+     *
+     * <p>可靠性（v0.2.7）：网络瞬态错误（SSL/握手中断、超时、连接 reset、连接中断、5xx）
+     * 在当前域最多重试 2 次（间隔 300ms / 800ms，共 3 次尝试）；auto 域名模式下若仍失败，
+     * 会依次尝试其它候选域（每域 1 次），结束后<b>不改变用户当前的域名选择</b>。
+     * 4xx 与 JSON 解析错误不重试（解析在请求成功之后进行）。诊断见
+     * {@link #lastDetailDiagnostics()} / {@link #setDiagnosticSink(Consumer)}。</p>
+     */
     public AsmrWorkDetail detail(long workId) throws IOException {
         ensureOpen();
         if (workId <= 0) throw new AsmrException("无效的作品 ID: " + workId, -1);
         String path = "/tracks/" + workId + "?v=1";
-        byte[] response = executeApi(path, "GET", null, true, JSON_LIMIT);
+        DetailFetch fetch = fetchDetailWithRetry(path);
         Object parsed;
         try {
-            parsed = AsmrJson.parse(response);
+            parsed = AsmrJson.parse(fetch.response());
         } catch (IOException e) {
             throw new AsmrException("详情响应解析失败: " + e.getMessage(), -1, null, e);
         }
@@ -779,6 +806,137 @@ public final class AsmrApi implements AutoCloseable {
         return new AsmrWorkDetail(work, collector.audioFiles, collector.textFiles,
                 collector.allFiles,
                 AsmrDirNode.build(collector.allFiles, new ArrayList<>(collector.folderPaths)));
+    }
+
+    /** detail 一次抓取的结果（用于诊断，不包含 URL/token）。 */
+    private record DetailFetch(byte[] response, int attempts, ApiEndpoint usedDomain,
+                               List<String> fallbackDomains) {
+    }
+
+    /**
+     * detail 的瞬态重试 + auto 域名回退。
+     *
+     * <p>当前域最多 {@link #DETAIL_MAX_ATTEMPTS} 次；仅瞬态错误重试。auto 模式下若重试耗尽，
+     * 对其它候选域各尝试 1 次（顺序从当前域之后开始）；无论成功失败都不改 endpoint 选择。</p>
+     */
+    private DetailFetch fetchDetailWithRetry(String path) throws IOException {
+        ensureDomainReady();
+        ApiEndpoint original = endpoint;
+        List<ApiEndpoint> candidates = autoDomain ? domainCandidates : List.of(original);
+        int attempts = 0;
+        List<String> fallback = new ArrayList<>();
+        AsmrException failure = null;
+        for (int i = 0; i < DETAIL_MAX_ATTEMPTS; i++) {
+            attempts++;
+            try {
+                byte[] response = executeOnEndpoint(original, path);
+                emitDetailDiagnostics(attempts, original, fallback);
+                return new DetailFetch(response, attempts, original, List.copyOf(fallback));
+            } catch (AsmrException error) {
+                failure = error;
+                if (!isTransientFailure(error) || i >= DETAIL_MAX_ATTEMPTS - 1) break;
+                sleepQuietly(DETAIL_RETRY_DELAYS_MS[i]);
+            }
+        }
+        if (autoDomain && failure != null && isTransientFailure(failure)) {
+            int originalIndex = candidates.indexOf(original);
+            for (int offset = 1; offset < candidates.size(); offset++) {
+                int index = originalIndex < 0 ? offset : (originalIndex + offset) % candidates.size();
+                ApiEndpoint candidate = candidates.get(index);
+                if (candidate.equals(original)) continue;
+                attempts++;
+                fallback.add(domainLabel(candidate));
+                try {
+                    byte[] response = executeOnEndpoint(candidate, path);
+                    emitDetailDiagnostics(attempts, candidate, fallback);
+                    return new DetailFetch(response, attempts, candidate, List.copyOf(fallback));
+                } catch (AsmrException error) {
+                    failure = error;
+                    if (!isTransientFailure(error)) break;
+                }
+            }
+        }
+        emitDetailDiagnostics(attempts, original, fallback);
+        throw failure != null ? failure : new AsmrException("详情请求失败", -1);
+    }
+
+    private byte[] executeOnEndpoint(ApiEndpoint target, String pathAndQuery) throws IOException {
+        return executeWithOrigin(URI.create(target.baseUrl() + pathAndQuery), "GET", null, true,
+                JSON_LIMIT, target);
+    }
+
+    /** 诊断串只包含 attempts、域名 host[:port] 与回退域名，绝不含 token / 完整 URL / 路径。 */
+    private void emitDetailDiagnostics(int attempts, ApiEndpoint usedDomain, List<String> fallbackDomains) {
+        String message = "detail attempts=" + attempts
+                + " domain=" + domainLabel(usedDomain)
+                + " fallback=" + (fallbackDomains.isEmpty() ? "none" : String.join(">", fallbackDomains));
+        lastDetailDiagnostics = message;
+        Consumer<String> sink = diagnosticSink;
+        if (sink != null) {
+            try {
+                sink.accept(message);
+            } catch (RuntimeException ignored) {
+                // 诊断输出失败不影响请求结果。
+            }
+        }
+    }
+
+    /** 域名诊断标签：host[:port]（不含 scheme / 路径 / 查询串）。 */
+    private static String domainLabel(ApiEndpoint target) {
+        int port = target.port();
+        boolean defaultPort = (port == 443 && target.baseUrl().startsWith("https://"))
+                || (port == 80 && target.baseUrl().startsWith("http://"));
+        return defaultPort ? target.host() : target.host() + ":" + port;
+    }
+
+    /** 最近一次 detail 的诊断串；失败时也会更新。 */
+    public String lastDetailDiagnostics() {
+        return lastDetailDiagnostics;
+    }
+
+    /** 设置可选诊断输出（如插件 logger）；消息不含 token/URL/请求体。 */
+    public void setDiagnosticSink(Consumer<String> sink) {
+        this.diagnosticSink = sink;
+    }
+
+    /**
+     * 是否瞬态错误（可重试）：4xx / 解析错误 / 响应过大一律 false；5xx 与网络层中断 true。
+     * 只依据状态码、异常类型与短消息关键词，不做域名/URL 输出。
+     */
+    private static boolean isTransientFailure(AsmrException failure) {
+        int status = failure.statusCode();
+        if (status >= 400 && status < 500) return false;
+        if (status >= 500) return true;
+        if (status != -1) return false;
+        Throwable current = failure;
+        while (current != null) {
+            if (current instanceof SSLException || current instanceof SocketTimeoutException
+                    || current instanceof EOFException || current instanceof SocketException) {
+                return true;
+            }
+            String message = current.getMessage();
+            if (message != null) {
+                String lower = message.toLowerCase(Locale.ROOT);
+                if (lower.contains("handshake") || lower.contains("connection reset")
+                        || lower.contains("connection aborted") || lower.contains("remote host terminated")
+                        || lower.contains("unexpected end of file") || lower.contains("timed out")
+                        || lower.contains("broken pipe") || lower.contains("connection shutdown")
+                        || lower.contains("connection closed") || lower.contains("connection refused")) {
+                    return true;
+                }
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static void sleepQuietly(long millis) throws AsmrException {
+        try {
+            Thread.sleep(Math.max(0L, millis));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AsmrException("请求已取消", -1, null, e);
+        }
     }
 
     /** 下载进度回调；由 {@link #downloadTo(String, Path, DownloadProgress)} 在调用线程同步回调。 */
@@ -1028,13 +1186,24 @@ public final class AsmrApi implements AutoCloseable {
         }
     }
 
-    /** 通用 GET，用于封面等二进制资源；失败抛 IOException。 */
+    /**
+     * 通用 GET，用于封面/歌词等二进制资源；失败抛 IOException。
+     *
+     * <p>网络瞬态错误（SSL/握手中断、超时、连接 reset、连接中断、5xx）会重试 1 次
+     * （250ms backoff）；4xx、非法 URL、响应过大等非瞬态错误不重试。</p>
+     */
     public byte[] fetchBytes(String url) throws IOException {
         ensureOpen();
         ensureDomainReady();
         if (isBlank(url)) throw new AsmrException("资源 URL 为空", -1);
         URI uri = requireHttpUri(url.trim());
-        return execute(uri, "GET", null, false, BINARY_LIMIT);
+        try {
+            return execute(uri, "GET", null, false, BINARY_LIMIT);
+        } catch (AsmrException failure) {
+            if (!isTransientFailure(failure)) throw failure;
+            sleepQuietly(FETCH_BYTES_RETRY_DELAY_MS);
+            return execute(uri, "GET", null, false, BINARY_LIMIT);
+        }
     }
 
     /**
@@ -2004,11 +2173,20 @@ public final class AsmrApi implements AutoCloseable {
     // ------------------------------------------------------------------
 
     private byte[] execute(URI target, String method, byte[] payload, boolean expectJson, int limit) throws IOException {
+        return executeWithOrigin(target, method, payload, expectJson, limit, endpoint);
+    }
+
+    /**
+     * 同 {@link #execute(URI, String, byte[], boolean, int)}，但 token 同源判断使用显式
+     * {@code authOrigin}（detail 的 auto 域名回退用：临时请求其它候选域时仍只向该候选域发 token）。
+     */
+    private byte[] executeWithOrigin(URI target, String method, byte[] payload, boolean expectJson, int limit,
+                                     ApiEndpoint authOrigin) throws IOException {
         ensureOpen();
         String currentMethod = method;
         byte[] currentPayload = payload;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            HttpURLConnection connection = openConnection(target, expectJson);
+            HttpURLConnection connection = openConnection(target, expectJson, timeoutMs, true, authOrigin);
             try {
                 connection.setRequestMethod(currentMethod);
                 if (currentPayload != null) {
@@ -2069,6 +2247,11 @@ public final class AsmrApi implements AutoCloseable {
 
     private HttpURLConnection openConnection(URI target, boolean expectJson, int effectiveTimeoutMs, boolean allowToken)
             throws IOException {
+        return openConnection(target, expectJson, effectiveTimeoutMs, allowToken, endpoint);
+    }
+
+    private HttpURLConnection openConnection(URI target, boolean expectJson, int effectiveTimeoutMs, boolean allowToken,
+                                             ApiEndpoint authOrigin) throws IOException {
         URL url = target.toURL();
         // 确定性代理：显式覆盖 > systemProxy（ProxySelector，再退 Windows 注册表）> 直连。
         // API 与 CDN 请求使用同一策略；token 是否附带仍只由 isApiOrigin 决定（探测请求不受影响）。
@@ -2084,7 +2267,7 @@ public final class AsmrApi implements AutoCloseable {
         connection.setRequestProperty("Accept", expectJson ? "application/json" : "image/*,*/*;q=0.8");
         connection.setRequestProperty("Accept-Encoding", "identity");
         String currentToken = token;
-        if (allowToken && !isBlank(currentToken) && isApiOrigin(target)) {
+        if (allowToken && !isBlank(currentToken) && isApiOrigin(target, authOrigin)) {
             connection.setRequestProperty("Authorization", "Bearer " + currentToken);
         }
         return connection;
@@ -2111,10 +2294,13 @@ public final class AsmrApi implements AutoCloseable {
     }
 
     private boolean isApiOrigin(URI uri) {
+        return isApiOrigin(uri, endpoint);
+    }
+
+    private static boolean isApiOrigin(URI uri, ApiEndpoint origin) {
         String host = uri.getHost();
-        ApiEndpoint current = endpoint;
-        if (host == null || !host.equalsIgnoreCase(current.host())) return false;
-        return effectivePort(uri) == current.port();
+        if (host == null || !host.equalsIgnoreCase(origin.host())) return false;
+        return effectivePort(uri) == origin.port();
     }
 
     private static int effectivePort(URI uri) {
