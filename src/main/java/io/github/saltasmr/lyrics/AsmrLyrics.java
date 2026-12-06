@@ -74,6 +74,14 @@ public final class AsmrLyrics {
 
     private static final Pattern NUMERIC_ENTITY = Pattern.compile("&#(x?)([0-9a-fA-F]+);");
 
+    /** v19 跨目录同名回退：字幕扩展名（从 text 文件基名剥离）。 */
+    private static final String[] SUBTITLE_SUFFIXES = {".vtt", ".lrc", ".txt"};
+
+    /** v19 跨目录同名回退：音频扩展名（text 形如 aa.mp3.vtt 时继续剥离末尾音频扩展名）。 */
+    private static final String[] AUDIO_SUFFIXES = {
+            ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma"
+    };
+
     /** 网络/详情提供者；由插件侧注入，避免在字幕包里 new 全局单例。 */
     public interface Provider {
 
@@ -93,6 +101,17 @@ public final class AsmrLyrics {
          * @throws IOException 网络失败（由 {@link AsmrLyrics#load} 兜底为 {@code null}）
          */
         byte[] fetchBytes(String url) throws IOException;
+    }
+
+    /**
+     * 诊断日志钩子（0.2.7 诊断版）：由插件主类注入，把歌词链路的关键步骤写到宿主日志
+     * （native-ui.log）里，用于真机排查“extension 是否被调用 / id 是否匹配 / 详情与下载是否成功”。
+     *
+     * <p>本接口不依赖 nativeui 包（避免包依赖环），实现方自行加前缀；任何异常都会被
+     * {@link #diag(String)} 吞掉，绝不影影响歌词/播放逻辑。</p>
+     */
+    public interface Diagnostics {
+        void log(String message);
     }
 
     /** 解析出来的媒体身份。 */
@@ -125,6 +144,9 @@ public final class AsmrLyrics {
     }
 
     private static volatile Provider provider;
+
+    /** 诊断日志钩子；null 表示关闭（插件未启用 / 已停用）。 */
+    private static volatile Diagnostics diagnostics;
 
     /** 串行化“取详情 → 匹配 → 下载 → 转换”这条链路，避免同一时间重复占用网络。 */
     private static final Object LOAD_LOCK = new Object();
@@ -204,7 +226,10 @@ public final class AsmrLyrics {
     public static void install(Provider newProvider) {
         Provider previous = provider;
         provider = newProvider;
-        if (previous != newProvider || newProvider == null) {
+        boolean changed = previous != newProvider || newProvider == null;
+        diag("provider " + (newProvider == null ? "clear" : "install")
+                + " changed=" + changed);
+        if (changed) {
             GENERATION.incrementAndGet();
             clearCaches();
             // 登录态 / 插件实例变化后，旧的手动选择不再可靠（字幕 hash 与账号可见性都可能变化）。
@@ -222,6 +247,31 @@ public final class AsmrLyrics {
     /** 当前是否已注入提供者（诊断用）。 */
     public static boolean isInstalled() {
         return provider != null;
+    }
+
+    /**
+     * 注入/清除诊断日志钩子（0.2.7 诊断版）。
+     *
+     * <p>插件主类在 {@code start()} 注入 Provider 后调用本方法，把日志接到 {@code NativeUiLog}
+     * （消息统一带 {@code lyrics:} 前缀）；{@code stop()} 时传 {@code null} 关闭。</p>
+     *
+     * @param sink 日志接收器；{@code null} 表示关闭
+     */
+    public static void setDiagnostics(Diagnostics sink) {
+        diagnostics = sink;
+    }
+
+    /** 写一条诊断日志；未启用 / sink 抛异常时静默忽略，绝不影响歌词行为。 */
+    private static void diag(String message) {
+        Diagnostics sink = diagnostics;
+        if (sink == null) {
+            return;
+        }
+        try {
+            sink.log(message);
+        } catch (Throwable ignored) {
+            // 诊断日志失败不能影响歌词/播放。
+        }
     }
 
     // ------------------------------------------------------------------
@@ -244,30 +294,51 @@ public final class AsmrLyrics {
      * @return 标准 LRC 文本；无可用歌词时 {@code null}
      */
     public static String load(String mediaItemId, String mediaTitle) {
+        String safeId = safeText(mediaItemId, 160);
+        String safeTitle = safeText(mediaTitle, 120);
+        diag("enter id=" + safeId + " title=" + safeTitle);
         try {
             // 1) 本地离线歌词：命中即刻返回，不读详情、不下载、不依赖 Provider。
             String local = localLyrics(mediaItemId);
             if (local != null && !local.isBlank()) {
+                diag("local-hit len=" + local.length());
                 return local;
             }
+            diag("local-miss");
             // 2) 在线路径（手动选择 > 自动匹配）。
             Provider current = provider;
             if (current == null) {
+                diag("return null reason=no-provider");
                 return null;
             }
             Identity identity = parseIdentity(mediaItemId);
             if (identity == null) {
+                diag("return null reason=bad-id");
                 return null;
             }
             long generation = GENERATION.get();
             synchronized (LOAD_LOCK) {
                 AsmrWorkDetail detail = cachedDetail(current, identity.workId());
                 if (detail == null) {
+                    diag("return null reason=detail-null work=" + identity.workId());
                     return null;
                 }
                 AsmrAudioFile audio = locateAudio(detail, identity.fileId(), mediaTitle);
+                diag(audio == null
+                        ? "audio unmatched file=" + identity.fileId() + " title=" + safeTitle
+                        : "audio file=" + audio.id() + " folder=" + safeText(audio.folder(), 80)
+                                + " hash=" + safeText(audio.hash(), 80));
                 ManualSelection manual = lookupManualSelection(
                         identity.workId(), identity.fileId(), mediaTitle, audio, detail);
+                if (manual.present()) {
+                    diag(manual.textFile() == null
+                            ? "manual stale key=" + safeText(manual.matchedAudioKey(), 80)
+                                    + " hash=" + safeText(manual.textHash(), 80)
+                            : "manual hit hash=" + safeText(manual.textHash(), 80)
+                                    + " file=" + safeText(manual.textFile().title(), 120));
+                } else {
+                    diag("manual miss");
+                }
                 if (manual.present() && manual.textFile() == null) {
                     // 过期选择（字幕已被服务端移除 / 换了作品）：清掉并回退自动匹配。
                     removeManualSelection(identity.workId(), manual.matchedAudioKey());
@@ -278,12 +349,24 @@ public final class AsmrLyrics {
                         : identity.cacheKey();
                 CachedLyric cached = lyricCacheLookup(cacheKey);
                 if (cached != null) {
+                    diag("cache-hit key=" + safeText(cacheKey, 120) + " len=" + cached.lrc().length());
                     return cached.lrc();
                 }
+                diag("cache-miss key=" + safeText(cacheKey, 120));
                 AsmrTextFile subtitle = manual.present()
                         ? manual.textFile()
                         : findSubtitle(detail, identity.fileId(), mediaTitle);
-                if (subtitle == null || subtitle.url().isBlank()) {
+                if (subtitle == null) {
+                    diag("return null reason=no-match audioFolder="
+                            + (audio == null ? "?" : safeText(audio.folder(), 80))
+                            + " textFiles=" + detail.textFiles().size());
+                    return null;
+                }
+                diag("match folder=" + safeText(subtitle.folder(), 80)
+                        + " file=" + safeText(subtitle.title(), 120)
+                        + " hash=" + safeText(subtitle.hash(), 80));
+                if (subtitle.url().isBlank()) {
+                    diag("return null reason=subtitle-no-url file=" + safeText(subtitle.title(), 120));
                     return null;
                 }
                 String lrc;
@@ -291,17 +374,24 @@ public final class AsmrLyrics {
                     lrc = fetchAndConvert(current, subtitle);
                 } catch (Throwable failure) {
                     // 宿主 IO 线程上不允许抛出：网络/解析/宿主异常都按“没有歌词”处理。
+                    diag("return null reason=fetch-convert-ex " + describe(failure));
                     return null;
                 }
                 if (lrc == null || lrc.isBlank()) {
+                    diag("return null reason=convert-empty file=" + safeText(subtitle.title(), 120));
                     return null;
                 }
                 if (generation == GENERATION.get() && provider == current) {
                     lyricCachePut(cacheKey, lrc);
+                    diag("cache-put key=" + safeText(cacheKey, 120) + " len=" + lrc.length());
+                } else {
+                    diag("cache-skip reason=provider-changed");
                 }
+                diag("return lrc len=" + lrc.length());
                 return lrc;
             }
         } catch (Throwable failure) {
+            diag("return null reason=exception " + describe(failure));
             return null;
         }
     }
@@ -309,13 +399,31 @@ public final class AsmrLyrics {
     /** 下载字幕文件并转换为 LRC；失败返回 {@code null}（由调用方决定是否兜底）。 */
     private static String fetchAndConvert(Provider current, AsmrTextFile subtitle) throws IOException {
         if (subtitle == null || subtitle.url().isBlank()) {
+            diag("fetch skip reason=no-url");
             return null;
         }
-        byte[] bytes = current.fetchBytes(subtitle.url());
+        String safeUrl = safeUrlText(subtitle.url());
+        diag("fetch begin " + safeUrl);
+        byte[] bytes;
+        try {
+            bytes = current.fetchBytes(subtitle.url());
+        } catch (IOException failure) {
+            diag("fetch fail " + safeUrl + " -> " + describe(failure));
+            throw failure;
+        }
+        int length = bytes == null ? 0 : bytes.length;
+        diag("fetch bytes=" + length + " " + safeUrl);
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_TEXT_BYTES) {
+            diag("fetch reject reason=bytes=" + length + " limit=" + MAX_TEXT_BYTES);
             return null;
         }
-        return convertSubtitle(subtitle.title(), decodeText(bytes));
+        String lrc = convertSubtitle(subtitle.title(), decodeText(bytes));
+        if (lrc == null) {
+            diag("vtt->lrc fail file=" + safeText(subtitle.title(), 120) + " bytes=" + length);
+        } else {
+            diag("vtt->lrc ok file=" + safeText(subtitle.title(), 120) + " len=" + lrc.length());
+        }
+        return lrc;
     }
 
     private static AsmrWorkDetail cachedDetail(Provider current, long workId) throws IOException {
@@ -323,7 +431,11 @@ public final class AsmrLyrics {
         synchronized (DETAIL_LOCK) {
             CachedDetail cached = DETAIL_CACHE.get(workId);
             if (cached != null && now - cached.loadedAtNanos() < DETAIL_TTL_NANOS) {
-                return cached.detail();
+                AsmrWorkDetail cachedDetail = cached.detail();
+                diag("detail-cache work=" + workId
+                        + " audio=" + cachedDetail.audioFiles().size()
+                        + " text=" + cachedDetail.textFiles().size());
+                return cachedDetail;
             }
         }
         AsmrWorkDetail detail = current.detail(workId);
@@ -331,6 +443,11 @@ public final class AsmrLyrics {
             synchronized (DETAIL_LOCK) {
                 DETAIL_CACHE.put(workId, new CachedDetail(detail, System.nanoTime()));
             }
+            diag("detail-fetch work=" + workId
+                    + " audio=" + detail.audioFiles().size()
+                    + " text=" + detail.textFiles().size());
+        } else {
+            diag("detail-null work=" + workId);
         }
         return detail;
     }
@@ -343,6 +460,7 @@ public final class AsmrLyrics {
             }
             if (System.nanoTime() - cached.loadedAtNanos() >= LYRIC_TTL_NANOS) {
                 LYRIC_CACHE.remove(key);
+                diag("cache-expired key=" + safeText(key, 120));
                 return null;
             }
             return cached;
@@ -371,36 +489,48 @@ public final class AsmrLyrics {
     /** 解析 {@code saltasmr:asmr:<workId>:<fileId>:<nonce>}；格式不符返回 {@code null}。 */
     private static Identity parseIdentity(String mediaItemId) {
         if (mediaItemId == null) {
+            diag("id-parse fail reason=null");
             return null;
         }
         String id = mediaItemId.trim();
         if (!id.regionMatches(true, 0, MEDIA_ID_PREFIX, 0, MEDIA_ID_PREFIX.length())) {
+            diag("id-parse fail reason=prefix id=" + safeText(id, 160));
             return null;
         }
         String[] parts = id.split(":", 6);
         if (parts.length < 4) {
+            diag("id-parse fail reason=segments=" + parts.length + " id=" + safeText(id, 160));
             return null;
         }
         try {
             long workId = Long.parseLong(parts[2].trim());
             long fileId = Long.parseLong(parts[3].trim());
             if (workId <= 0) {
+                diag("id-parse fail reason=work-id work=" + workId + " id=" + safeText(id, 160));
                 return null;
             }
+            diag("id-parse ok work=" + workId + " file=" + fileId);
             return new Identity(workId, fileId);
         } catch (NumberFormatException invalid) {
+            diag("id-parse fail reason=number id=" + safeText(id, 160));
             return null;
         }
     }
 
     /**
-     * 在作品详情里为当前音频找同目录字幕文件。
+     * 在作品详情里为当前音频找字幕文件。
      *
-     * <p>顺序与 Yuro 一致：{@code aa.vtt} → {@code aa.mp3.vtt} → {@code aa.lrc} →
-     * {@code aa.mp3.lrc}（大小写不敏感）。优先按 audio 的 fileId 定位当前音频，找不到时
-     * 退回按标题（宿主回调的 title）匹配。只有当音频的目录信息缺失（例如旧数据 / 合成详情）
-     * 时才允许跨目录的唯一匹配；目录已知但同目录无字幕时返回 {@code null}，绝不拿别的曲目的
-     * 字幕冒充。</p>
+     * <p>匹配顺序：</p>
+     * <ol>
+     *   <li>先按 Yuro 规则在<b>同目录</b>找：{@code aa.vtt} → {@code aa.mp3.vtt} →
+     *       {@code aa.lrc} → {@code aa.mp3.lrc}（大小写不敏感）；</li>
+     *   <li>v19：同目录未命中时做<b>跨目录同名回退</b>——音频基名（去扩展名）与 text 文件基名
+     *       （去 {@code .vtt/.lrc/.txt} 及末尾 {@code .mp3/.wav} 等）相同即可；多候选取
+     *       同目录 &gt; 父目录/最近祖先 &gt; 其它目录，再按服务端 tracks 顺序取第一个。
+     *       用于字幕放在父目录（例：音频 {@code 音声/SEなし/xx.mp3}、字幕
+     *       {@code 音声/01_...lrc}）的作品；</li>
+     *   <li>目录信息缺失（旧数据 / 预览合成详情）时保留原有的“全作品唯一同名”兜底。</li>
+     * </ol>
      *
      * @param detail     作品详情
      * @param fileId     音频文件 id（来自媒体项 id；未知传 -1）
@@ -426,8 +556,18 @@ public final class AsmrLyrics {
                 return sameFolder;
             }
         }
+        // v19：同目录未命中 → 跨目录同名回退（字幕可能在父目录 / 其它目录）。
+        AsmrTextFile fallback = findCrossFolderFallback(detail.textFiles(), audioTitle, folder);
+        if (fallback != null) {
+            diag("match-fallback folder=" + safeText(fallback.folder(), 80)
+                    + " file=" + safeText(fallback.title(), 120)
+                    + " hash=" + safeText(fallback.hash(), 80));
+            return fallback;
+        }
         boolean folderKnown = audio != null && !folder.isBlank();
         if (folderKnown) {
+            diag("match-fallback-none audioFolder=" + safeText(folder, 80)
+                    + " textFiles=" + detail.textFiles().size());
             return null;
         }
         // 目录信息不可用（旧数据 / 预览数据）时才退化到全局唯一匹配，避免误取其它目录字幕。
@@ -444,8 +584,9 @@ public final class AsmrLyrics {
      * 自动匹配 helper（供 native-ui 详情页显示“当前音频自动匹配到的字幕”）。
      *
      * <p>行为与扩展点内部完全一致：同目录优先 {@code aa.vtt} → {@code aa.mp3.vtt} →
-     * {@code aa.lrc} → {@code aa.mp3.lrc}；目录已知但同目录无字幕时返回 {@code null}；
-     * 仅当目录信息缺失时才做“全作品唯一同名”兜底。本方法不访问网络、不修改任何状态。</p>
+     * {@code aa.lrc} → {@code aa.mp3.lrc}；同目录未命中后做 v19 跨目录同名回退（同目录 &gt;
+     * 父目录/最近祖先 &gt; 其它目录，再按服务端顺序）；目录信息缺失时才做“全作品唯一同名”兜底。
+     * 本方法不访问网络、不修改任何状态。</p>
      *
      * @param detail        作品详情（tracks 树拍平结果）
      * @param audioFileName 音频文件名（{@code AsmrAudioFile.title()} 或宿主回调标题）
@@ -792,6 +933,135 @@ public final class AsmrLyrics {
             unique = file;
         }
         return unique;
+    }
+
+    // ------------------------------------------------------------------
+    // v19：跨目录同名回退（同目录未命中时，字幕可能放在父目录 / 其它目录）
+    // ------------------------------------------------------------------
+
+    /** 同名回退候选（rank 越小越优先；index 为服务端 tracks 顺序，用于稳定 tie-break）。 */
+    private record ScoredTextFile(int rank, int index, AsmrTextFile file) {
+    }
+
+    /**
+     * 在全部 text 文件里按“归一化基名相同”找字幕：音频基名去掉扩展名；text 基名去掉
+     * {@code .vtt/.lrc/.txt} 后再去掉末尾 {@code .mp3/.wav} 等音频扩展名。
+     *
+     * <p>多候选排序：同目录（rank 0）&gt; 父目录 / 最近祖先（rank=深度差，越小越近）&gt;
+     * 其它目录（rank 1000）；同 rank 再按服务端 tracks 顺序。只考虑 {@code .vtt/.lrc}，
+     * {@code .txt} 台本不会参与。</p>
+     */
+    private static AsmrTextFile findCrossFolderFallback(List<AsmrTextFile> files, String audioTitle,
+                                                        String audioFolder) {
+        String audioBase = normalizeAudioBase(audioTitle);
+        if (audioBase.isEmpty()) {
+            return null;
+        }
+        String normalizedAudioFolder = normalizeFolder(audioFolder);
+        List<ScoredTextFile> matches = new ArrayList<>();
+        for (int index = 0; index < files.size(); index++) {
+            AsmrTextFile file = files.get(index);
+            if (!isSubtitleFile(file.title())) {
+                continue;
+            }
+            if (!audioBase.equals(normalizeTextBase(file.title()))) {
+                continue;
+            }
+            int rank = fallbackRank(normalizeFolder(file.folder()), normalizedAudioFolder);
+            matches.add(new ScoredTextFile(rank, index, file));
+        }
+        if (matches.isEmpty()) {
+            return null;
+        }
+        matches.sort(Comparator.comparingInt(ScoredTextFile::rank)
+                .thenComparingInt(ScoredTextFile::index));
+        return matches.get(0).file();
+    }
+
+    private static boolean isSubtitleFile(String title) {
+        if (title == null) {
+            return false;
+        }
+        String lower = title.trim().toLowerCase(Locale.ROOT);
+        return lower.endsWith(".vtt") || lower.endsWith(".lrc");
+    }
+
+    /** 音频基名：去掉最后一个扩展名（{@code 01_abc.mp3} → {@code 01_abc}）。 */
+    private static String normalizeAudioBase(String title) {
+        String value = title == null ? "" : title.trim();
+        int dot = value.lastIndexOf('.');
+        if (dot > 0) {
+            value = value.substring(0, dot);
+        }
+        return value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /** text 基名：先去掉字幕扩展名，再去掉末尾音频扩展名（{@code 01_abc.wav.vtt} → {@code 01_abc}）。 */
+    private static String normalizeTextBase(String title) {
+        String value = title == null ? "" : title.trim();
+        String lower = value.toLowerCase(Locale.ROOT);
+        for (String suffix : SUBTITLE_SUFFIXES) {
+            if (lower.endsWith(suffix)) {
+                value = value.substring(0, value.length() - suffix.length());
+                lower = value.toLowerCase(Locale.ROOT);
+                break;
+            }
+        }
+        for (String suffix : AUDIO_SUFFIXES) {
+            if (lower.endsWith(suffix)) {
+                value = value.substring(0, value.length() - suffix.length());
+                break;
+            }
+        }
+        return value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static String normalizeFolder(String folder) {
+        if (folder == null) {
+            return "";
+        }
+        String value = folder.trim().replace('\\', '/');
+        while (value.contains("//")) {
+            value = value.replace("//", "/");
+        }
+        while (value.startsWith("/")) {
+            value = value.substring(1);
+        }
+        while (value.endsWith("/")) {
+            value = value.substring(0, value.length() - 1);
+        }
+        return value;
+    }
+
+    /**
+     * 同名回退优先级：同目录 0；text 目录是音频目录的祖先时取深度差（父目录 1、祖父目录 2…）；
+     * 其它目录 1000。
+     */
+    private static int fallbackRank(String textFolder, String audioFolder) {
+        if (textFolder.equalsIgnoreCase(audioFolder)) {
+            return 0;
+        }
+        String prefix = textFolder.isEmpty() ? "" : textFolder + "/";
+        if (audioFolder.startsWith(prefix)) {
+            int depth = segmentCount(audioFolder) - segmentCount(textFolder);
+            if (depth > 0) {
+                return depth;
+            }
+        }
+        return 1000;
+    }
+
+    private static int segmentCount(String folder) {
+        if (folder == null || folder.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (String segment : folder.split("/")) {
+            if (!segment.isEmpty()) {
+                count++;
+            }
+        }
+        return count;
     }
 
     // ------------------------------------------------------------------
@@ -1248,5 +1518,72 @@ public final class AsmrLyrics {
         String value = fileName.trim();
         int dot = value.lastIndexOf('.');
         return dot > 0 ? value.substring(0, dot) : value;
+    }
+
+    /** 诊断日志用：把任意文本压成单行并截断（避免大段 dump / 换行破坏日志）。 */
+    private static String safeText(String text, int max) {
+        if (text == null) {
+            return "<null>";
+        }
+        String value = text.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim();
+        return value.length() <= max ? value : value.substring(0, max) + "...";
+    }
+
+    /**
+     * 诊断日志用 URL 摘要：只保留 {@code scheme://host} + 路径最后一段，<b>去掉 query/fragment</b>
+     * （token 通常在 query 或 Authorization 里，不打印）。
+     */
+    private static String safeUrlText(String url) {
+        if (url == null) {
+            return "<null-url>";
+        }
+        String value = url.trim();
+        if (value.isEmpty()) {
+            return "<empty-url>";
+        }
+        int query = value.indexOf('?');
+        if (query >= 0) {
+            value = value.substring(0, query);
+        }
+        int fragment = value.indexOf('#');
+        if (fragment >= 0) {
+            value = value.substring(0, fragment);
+        }
+        int schemeEnd = value.indexOf("://");
+        String scheme = schemeEnd > 0 ? value.substring(0, schemeEnd) : "?";
+        String rest = schemeEnd > 0 ? value.substring(schemeEnd + 3) : value;
+        int slash = rest.indexOf('/');
+        String host = slash >= 0 ? rest.substring(0, slash) : rest;
+        String path = slash >= 0 ? rest.substring(slash) : "";
+        String tail = path;
+        int lastSlash = path.lastIndexOf('/');
+        if (lastSlash >= 0 && lastSlash < path.length() - 1) {
+            tail = path.substring(lastSlash + 1);
+        }
+        return scheme + "://" + safeText(host, 80) + "/..." + safeText(tail, 60);
+    }
+
+    /** 诊断日志用异常摘要：只写类名 + 脱敏/截断后的 message，不 dump 堆栈。 */
+    private static String describe(Throwable failure) {
+        if (failure == null) {
+            return "<no-exception>";
+        }
+        String message = failure.getMessage();
+        return failure.getClass().getSimpleName()
+                + (message == null ? "" : ": " + sanitizeLogText(message));
+    }
+
+    /** 日志文本二次脱敏：截断 + 去掉 query 里可能出现的 token / Authorization 片段。 */
+    private static String sanitizeLogText(String message) {
+        String text = safeText(message, 160);
+        int token = text.indexOf("token=");
+        if (token >= 0) {
+            text = text.substring(0, token) + "token=***";
+        }
+        int bearer = text.indexOf("Bearer ");
+        if (bearer >= 0) {
+            text = text.substring(0, bearer) + "Bearer ***";
+        }
+        return text;
     }
 }

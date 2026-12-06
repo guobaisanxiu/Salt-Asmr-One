@@ -46,6 +46,7 @@ public final class LyricsConverterContractTest {
         testLrcPassthrough();
         testDecodeText();
         testSubtitleMatching();
+        testCrossFolderFallback();
         testExtensionAndProvider();
         testExtensionRegistration();
         AsmrTestSupport.finish("LyricsConverterContractTest");
@@ -182,8 +183,15 @@ public final class LyricsConverterContractTest {
         AsmrWorkDetail crossFolder = detail(102L,
                 List.of(audio(1L, "a.mp3", "d1")),
                 List.of(text("a.vtt", "d2")));
-        AsmrTestSupport.checkEquals(null, AsmrLyrics.findSubtitle(crossFolder, 1L, null),
-                "目录已知但字幕在别的目录时返回 null");
+        AsmrTextFile crossFallback = AsmrLyrics.findSubtitle(crossFolder, 1L, null);
+        AsmrTestSupport.check(crossFallback != null && "a.vtt".equals(crossFallback.title()),
+                "v19 跨目录同名回退：目录不同但基名相同也能命中");
+
+        AsmrWorkDetail differentBase = detail(1021L,
+                List.of(audio(1L, "a.mp3", "d1")),
+                List.of(text("b.vtt", "d2")));
+        AsmrTestSupport.checkEquals(null, AsmrLyrics.findSubtitle(differentBase, 1L, null),
+                "跨目录回退不误配不同基名");
 
         AsmrWorkDetail legacy = detail(103L,
                 List.of(new AsmrAudioFile(1L, "1/1", "a.mp3", "http://x/a", 1L)),
@@ -196,8 +204,9 @@ public final class LyricsConverterContractTest {
                 List.of(new AsmrAudioFile(1L, "1/1", "a.mp3", "http://x/a", 1L)),
                 List.of(new AsmrTextFile("", "a.vtt", "http://x/1.vtt", 1L, "d1"),
                         new AsmrTextFile("", "a.vtt", "http://x/2.vtt", 1L, "d2")));
-        AsmrTestSupport.checkEquals(null, AsmrLyrics.findSubtitle(ambiguous, 1L, null),
-                "目录信息缺失且候选不唯一时返回 null（不猜）");
+        AsmrTextFile ambiguousHit = AsmrLyrics.findSubtitle(ambiguous, 1L, null);
+        AsmrTestSupport.check(ambiguousHit != null && "http://x/1.vtt".equals(ambiguousHit.url()),
+                "目录信息缺失且多候选时按服务端顺序取第一个（v19 回退）");
 
         AsmrWorkDetail lrcDetail = detail(105L,
                 List.of(audio(1L, "t.mp3", "d")),
@@ -205,6 +214,70 @@ public final class LyricsConverterContractTest {
         AsmrTextFile vttFirst = AsmrLyrics.findSubtitle(lrcDetail, 1L, null);
         AsmrTestSupport.check(vttFirst != null && "t.vtt".equals(vttFirst.title()),
                 "同时存在 .vtt/.lrc 时按 Yuro 顺序优先 .vtt");
+    }
+
+    // ------------------------------------------------------------------
+    // v19 跨目录同名回退
+    // ------------------------------------------------------------------
+
+    private static void testCrossFolderFallback() {
+        AsmrTestSupport.section("v19 跨目录同名回退");
+
+        // 用户日志场景：音频在 音声/SEなし，字幕在父目录 音声/。
+        AsmrWorkDetail parent = detail(1100L,
+                List.of(audio(1L, "01_パパ大好き♡（プロローグ）.mp3", "音声（MP3）/SEなし")),
+                List.of(
+                        new AsmrTextFile("1100/t0", "01_パパ大好き♡（プロローグ）.lrc",
+                                "http://x/other.lrc", 1L, "其它"),
+                        new AsmrTextFile("1100/t1", "01_パパ大好き♡（プロローグ）.lrc",
+                                "http://x/parent.lrc", 1L, "音声（MP3）")));
+        AsmrTextFile parentHit = AsmrLyrics.findSubtitle(parent, 1L, null);
+        AsmrTestSupport.check(parentHit != null && "http://x/parent.lrc".equals(parentHit.url()),
+                "音频在子目录、字幕在父目录：优先父目录（即使其它目录候选在服务端更靠前）");
+
+        // 最近祖先优先：a/b/c 音频 → a/b 的字幕优于 a。
+        AsmrWorkDetail nearest = detail(1101L,
+                List.of(audio(1L, "x.mp3", "a/b/c")),
+                List.of(
+                        new AsmrTextFile("1101/t0", "x.lrc", "http://x/a.lrc", 1L, "a"),
+                        new AsmrTextFile("1101/t1", "x.lrc", "http://x/ab.lrc", 1L, "a/b"),
+                        new AsmrTextFile("1101/t2", "x.lrc", "http://x/z.lrc", 1L, "z")));
+        AsmrTextFile nearestHit = AsmrLyrics.findSubtitle(nearest, 1L, null);
+        AsmrTestSupport.check(nearestHit != null && "http://x/ab.lrc".equals(nearestHit.url()),
+                "多级祖先时取最近祖先（a/b 优于 a）");
+
+        // 没有祖先关系时按服务端顺序取第一个。
+        AsmrWorkDetail otherOrder = detail(1102L,
+                List.of(audio(1L, "q.mp3", "d1")),
+                List.of(
+                        new AsmrTextFile("1102/t0", "q.lrc", "http://x/first.lrc", 1L, "d2"),
+                        new AsmrTextFile("1102/t1", "q.lrc", "http://x/second.lrc", 1L, "d3")));
+        AsmrTextFile ordered = AsmrLyrics.findSubtitle(otherOrder, 1L, null);
+        AsmrTestSupport.check(ordered != null && "http://x/first.lrc".equals(ordered.url()),
+                "无祖先关系时多个其它目录候选按服务端顺序取第一个");
+
+        // 字幕带尾部音频扩展名（aa.mp3.vtt）与音频基名一致。
+        AsmrWorkDetail suffix = detail(1103L,
+                List.of(audio(1L, "01_abc.mp3", "音声/SEなし")),
+                List.of(text("01_abc.wav.vtt", "音声")));
+        AsmrTestSupport.check(AsmrLyrics.findSubtitle(suffix, 1L, null) != null,
+                "text 形如 aa.wav.vtt 时剥离字幕+音频扩展名后仍与音频基名匹配");
+
+        // 台本 .txt 即使基名相同也不参与回退。
+        AsmrWorkDetail txtOnly = detail(1104L,
+                List.of(audio(1L, "track.mp3", "d/sub")),
+                List.of(text("track.txt", "d")));
+        AsmrTestSupport.checkEquals(null, AsmrLyrics.findSubtitle(txtOnly, 1L, null),
+                "同名 .txt 台本不参与跨目录回退");
+        AsmrTestSupport.checkEquals(null, AsmrLyrics.matchSubtitle(txtOnly, "track.mp3"),
+                "matchSubtitle 对同名台本同样返回 null");
+
+        // 不同基名不误配。
+        AsmrWorkDetail wrongBase = detail(1105L,
+                List.of(audio(1L, "aaa.mp3", "d/sub")),
+                List.of(text("bbb.lrc", "d")));
+        AsmrTestSupport.checkEquals(null, AsmrLyrics.findSubtitle(wrongBase, 1L, null),
+                "基名不同的跨目录字幕不会被误配");
     }
 
     // ------------------------------------------------------------------

@@ -11,6 +11,7 @@ import io.github.saltasmr.asmr.AsmrPage;
 import io.github.saltasmr.asmr.AsmrWork;
 import io.github.saltasmr.asmr.AsmrWorkDetail;
 import io.github.saltasmr.plugin.AsmrErrors;
+import io.github.saltasmr.plugin.AsmrHistoryStore;
 import io.github.saltasmr.plugin.AsmrService;
 import com.xuncorp.spw.workshop.api.WorkshopApi;
 import java.io.IOException;
@@ -141,37 +142,155 @@ public final class AsmrUiState {
     /**
      * 当前 Salt 正在播放的媒体如果是本插件曲目，返回反解出的 workId；否则返回 0。
      *
-     * <p>v6 优先级：先信任 {@link AsmrService#lastPlayedWorkId()}（本插件自己记录的成功入队作品，
-     * 用户反馈比反解宿主媒体 id 更可靠）；再尝试从宿主
-     * {@code WorkshopApi.playback().getCurrentMediaItem()} 的 id 反解
-     * （{@code saltasmr:asmr:&lt;workId&gt;:&lt;fileId&gt;:&lt;nonce&gt;} 或旧 {@code asmr:<workId>:<fileId>}）。</p>
+     * <p>v20 优先级（修复本地播放时「返回当前播放」打开上一个在线作品）：</p>
+     * <ol>
+     *   <li>优先读宿主 {@code WorkshopApi.playback().getCurrentMediaItem()} 的 id 反解
+     *       （{@code saltasmr:asmr:&lt;work&gt;:&lt;file&gt;:&lt;nonce&gt;}、{@code saltasmr:local:&lt;work&gt;:&lt;index&gt;}、
+     *       旧 {@code asmr:&lt;work&gt;:&lt;file&gt;}），解析到 &gt;0 直接返回；</li>
+     *   <li>宿主无当前项/id 解析失败时，若 path 是 {@code saltasmr://media/...} 或本插件最近一次播放
+     *       （含本地播放记录 {@link AsmrService#recordLocalPlayback(long)}）有值，则用该值；</li>
+     *   <li>最后回退 {@link AsmrService#lastPlayedWorkId()}（宿主接口不可用时的兜底）。</li>
+     * </ol>
      */
     public long currentPlaybackWorkId() {
         AsmrService current = service;
-        if (current != null) {
-            long last = current.lastPlayedWorkId();
-            if (last > 0L) {
-                return last;
-            }
-        }
+        String hostId = null;
+        String hostPath = null;
         try {
             Object item = WorkshopApi.playback().getCurrentMediaItem();
-            if (item == null) {
-                return 0L;
+            if (item != null) {
+                hostId = readPlaybackMember(item, "getId");
+                hostPath = readPlaybackMember(item, "getPath");
             }
-            String id = readPlaybackMember(item, "getId");
-            long parsed = parseAsmrMediaId(id);
-            if (parsed > 0L) {
-                return parsed;
-            }
-            String path = readPlaybackMember(item, "getPath");
-            if (path != null && path.startsWith("saltasmr://media/") && current != null) {
-                return current.lastPlayedWorkId();
-            }
-        } catch (Throwable ignored) {
-            // 宿主播放接口不可用/未初始化：视为“还没有播放过 ASMR.ONE 作品”。
+        } catch (Throwable failure) {
+            NativeUiLog.log("return-play: host playback unavailable: " + failure);
         }
-        return 0L;
+        long lastPlayed = current == null ? 0L : current.lastPlayedWorkId();
+        boolean lastPlayedLocal = current != null && current.lastPlayedLocal();
+        long resolved = resolvePlaybackWorkId(hostId, hostPath, lastPlayed, lastPlayedLocal);
+        NativeUiLog.log("return-play: current id=" + hostId
+                + " parsed=" + parseAsmrMediaId(hostId)
+                + " local=" + (isLocalMediaId(hostId) ? "yes" : "no")
+                + " resolved=" + resolved
+                + " lastPlayed=" + lastPlayed
+                + " lastLocal=" + (lastPlayedLocal ? "yes" : "no"));
+        return resolved;
+    }
+
+    /**
+     * v20：纯解析（无宿主依赖，便于离线单测）：由宿主当前项 + 最近播放记录推出 workId。
+     *
+     * @param hostMediaId     宿主当前媒体项 id（可空）
+     * @param hostMediaPath   宿主当前媒体项 path（可空）
+     * @param lastPlayed      本插件最近一次成功播放的 workId（0 = 没有）
+     * @param lastPlayedLocal 最近一次播放是否本地（仅语义/日志；优先级不变）
+     * @return 解析出的 workId；无则 0
+     */
+    public static long resolvePlaybackWorkId(
+            String hostMediaId,
+            String hostMediaPath,
+            long lastPlayed,
+            boolean lastPlayedLocal) {
+        long parsed = parseAsmrMediaId(hostMediaId);
+        if (parsed > 0L) {
+            return parsed;
+        }
+        if (hostMediaPath != null
+                && hostMediaPath.startsWith("saltasmr://media/")
+                && lastPlayed > 0L) {
+            return lastPlayed;
+        }
+        return lastPlayed > 0L ? lastPlayed : 0L;
+    }
+
+    /** v20：媒体 id 是否本地（已下载）播放曲目。 */
+    public static boolean isLocalMediaId(String id) {
+        return id != null && id.startsWith("saltasmr:local:");
+    }
+
+    /** v20：记录一次本地（已下载）播放，供宿主接口不可用时「返回当前播放」兜底。 */
+    public void recordLocalPlayback(long workId) {
+        AsmrService current = service;
+        if (current != null) {
+            current.recordLocalPlayback(workId);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v21：历史浏览门面（页面在 Dispatchers.IO 调用）
+    // ------------------------------------------------------------------
+
+    /** v21：历史浏览条目（按 openedAt 倒序；服务未就绪返回空列表）。 */
+    public List<AsmrHistoryStore.Entry> historyEntries() {
+        AsmrService current = service;
+        if (current == null) {
+            return List.of();
+        }
+        try {
+            return current.history().list();
+        } catch (Throwable failure) {
+            NativeUiLog.warn("history: list failed", failure);
+            return List.of();
+        }
+    }
+
+    /** v21：历史浏览保存条数（0=不记录；白名单裁剪，非法回退 20）。 */
+    public int historyLimit() {
+        AsmrService current = service;
+        if (current == null) {
+            return AsmrHistoryStore.DEFAULT_LIMIT;
+        }
+        try {
+            return current.historyLimit();
+        } catch (Throwable failure) {
+            return AsmrHistoryStore.DEFAULT_LIMIT;
+        }
+    }
+
+    /** v21：记录一次「进入详情」（limit=0 时 store 不写盘、不改已有记录）。 */
+    public void recordHistory(long workId, String sourceId, String title, String circleName,
+            String coverUrl, String coverPath, boolean local) {
+        AsmrService current = service;
+        if (current == null || workId <= 0L) {
+            return;
+        }
+        try {
+            current.history().record(
+                    new AsmrHistoryStore.Entry(workId, sourceId, title, circleName,
+                            coverUrl, coverPath, local, System.currentTimeMillis()),
+                    current.historyLimit());
+        } catch (Throwable failure) {
+            NativeUiLog.warn("history: record failed", failure);
+        }
+    }
+
+    /** v21：清空历史浏览；服务未就绪返回 false。 */
+    public boolean clearHistory() {
+        AsmrService current = service;
+        if (current == null) {
+            return false;
+        }
+        try {
+            current.history().clear();
+            return true;
+        } catch (Throwable failure) {
+            NativeUiLog.warn("history: clear failed", failure);
+            return false;
+        }
+    }
+
+    /** v21：删除单条历史（workId + local）；返回是否有删除。 */
+    public boolean removeHistory(long workId, boolean local) {
+        AsmrService current = service;
+        if (current == null || workId <= 0L) {
+            return false;
+        }
+        try {
+            return current.history().remove(workId, local);
+        } catch (Throwable failure) {
+            NativeUiLog.warn("history: remove failed", failure);
+            return false;
+        }
     }
 
     /** 从插件媒体 id 反解 workId；支持 {@code saltasmr:asmr:<work>:<file>:<nonce>} 与旧 {@code asmr:<work>:<file>}。 */

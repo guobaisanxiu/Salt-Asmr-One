@@ -114,6 +114,29 @@
         },
         {
           "type": "list",
+          "key": "ui.historyLimit",
+          "title": "历史浏览记录保存数量",
+          "summary": "历史浏览记录保存数量（选“不记录”关闭）",
+          "entries": [
+            "不记录",
+            "10 条",
+            "20 条",
+            "50 条",
+            "100 条",
+            "200 条"
+          ],
+          "entry_values": [
+            "0",
+            "10",
+            "20",
+            "50",
+            "100",
+            "200"
+          ],
+          "default_value": "20"
+        },
+        {
+          "type": "list",
           "key": "cache.maxMb",
           "title": "缓存上限",
           "summary": "本地缓存上限；「不缓存」表示关闭，无上限不自动清理",
@@ -149,21 +172,21 @@
         {
           "type": "edittext",
           "key": "download.dir",
-          "title": "下载目录",
-          "summary": "作品下载保存位置，留空每次选择",
+          "title": "存储目录",
+          "summary": "作品下载与本地字幕的保存位置，留空每次选择",
           "default_value": ""
         },
         {
           "type": "list",
           "key": "download.concurrency",
-          "title": "同时下载数",
-          "summary": "同时下载的任务数量",
+          "title": "同时下载文件数",
+          "summary": "同一作品内并行下载的文件数量",
           "entries": [
-            "1 个任务",
-            "2 个任务",
-            "3 个任务",
-            "4 个任务",
-            "5 个任务"
+            "1 个文件",
+            "2 个文件",
+            "3 个文件",
+            "4 个文件",
+            "5 个文件"
           ],
           "entry_values": [
             "1",

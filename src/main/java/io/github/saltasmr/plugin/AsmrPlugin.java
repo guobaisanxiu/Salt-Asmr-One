@@ -150,6 +150,12 @@ public final class AsmrPlugin extends SpwPlugin {
             } catch (Throwable failure) {
                 NativeUiLog.warn("download: apply concurrency failed", failure);
             }
+            // v21：启动时按配置目录初始化历史浏览存储（懒加载数据；limit=0 时不记录）。
+            try {
+                service.history();
+            } catch (Throwable failure) {
+                NativeUiLog.warn("history: init failed", failure);
+            }
         }
         installServiceHooks(service);        try {
             NativeUiLog.init(configManager);
@@ -238,6 +244,7 @@ public final class AsmrPlugin extends SpwPlugin {
         uiState = null;
         nativeUiStatus = "未安装";
         try {
+            AsmrLyrics.setDiagnostics(null);
             AsmrLyrics.uninstall();
         } catch (Throwable ignored) {
             // 歌词扩展未注入或已停用时忽略。
@@ -491,16 +498,53 @@ public final class AsmrPlugin extends SpwPlugin {
             AsmrLyrics.Provider provider = new AsmrLyrics.Provider() {
                 @Override
                 public AsmrWorkDetail detail(long workId) throws IOException {
-                    return target.detail(workId);
+                    // v17：优先复用服务端详情短期缓存（弱网/瞬断时歌词仍可用），未命中再走网络。
+                    AsmrWorkDetail cached = target.cachedDetail(workId);
+                    if (cached != null) {
+                        NativeUiLog.log("lyrics: detail cache-hit work=" + workId
+                                + " audio=" + cached.audioFiles().size()
+                                + " text=" + cached.textFiles().size());
+                        return cached;
+                    }
+                    try {
+                        AsmrWorkDetail fresh = target.detail(workId);
+                        if (fresh != null) {
+                            NativeUiLog.log("lyrics: detail ok work=" + workId
+                                    + " audio=" + fresh.audioFiles().size()
+                                    + " text=" + fresh.textFiles().size());
+                        }
+                        return fresh;
+                    } catch (IOException failure) {
+                        NativeUiLog.log("lyrics: detail unavailable work=" + workId
+                                + " cause=" + AsmrErrors.describe(failure));
+                        throw failure;
+                    } catch (Throwable failure) {
+                        NativeUiLog.log("lyrics: detail unavailable work=" + workId
+                                + " cause=" + AsmrErrors.describe(failure));
+                        throw AsmrErrors.asIOException("加载作品详情", failure);
+                    }
                 }
 
                 @Override
                 public byte[] fetchBytes(String url) throws IOException {
-                    return target.fetchBytes(url);
+                    try {
+                        return target.fetchBytes(url);
+                    } catch (IOException failure) {
+                        NativeUiLog.log("lyrics: fetch failed cause="
+                                + AsmrErrors.describe(failure));
+                        throw failure;
+                    } catch (Throwable failure) {
+                        NativeUiLog.log("lyrics: fetch failed cause="
+                                + AsmrErrors.describe(failure));
+                        throw AsmrErrors.asIOException("下载资源", failure);
+                    }
                 }
             };
             lyricsProvider = provider;
             AsmrLyrics.install(provider);
+            // 0.2.7 诊断版：歌词链路日志统一走 native-ui.log（前缀 lyrics:），stop 时清除。
+            AsmrLyrics.setDiagnostics(message -> NativeUiLog.log("lyrics: " + message));
+            NativeUiLog.log("lyrics: diagnostics enabled (provider installed)");
         } catch (Throwable failure) {
             toast("字幕歌词初始化失败：" + AsmrErrors.describe(failure),
                     WorkshopApi.Ui.ToastType.Warning);

@@ -24,6 +24,14 @@ public interface StreamBinding extends AutoCloseable {
 
     void unregister(String path);
 
+    /** Binds a generated cover-FLAC path to the real downloaded audio file (offline reads). */
+    default void registerLocalFile(String path, java.nio.file.Path audioFile) {
+        throw new UnsupportedOperationException("Local file streams unavailable");
+    }
+
+    /** Removes a local-file binding; existing native streams keep their own file handles. */
+    default void unregisterLocalFile(String path) { }
+
     default void revoke(URI localUri) { }
 
     ReversibleInterceptorLists attach(Object engine) throws ReflectiveOperationException;
