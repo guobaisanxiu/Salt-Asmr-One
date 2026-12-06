@@ -1,0 +1,180 @@
+{
+  "configs": [
+    {
+      "title": "ASMR.ONE",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "打开 ASMR.ONE",
+          "summary": "打开 ASMR.ONE 页面",
+          "arrow_type": "link",
+          "on_click": "io.github.saltasmr.plugin.AsmrPlugin.openWindow"
+        },
+        {
+          "type": "button",
+          "title": "检查运行状态",
+          "summary": "检查插件运行状态并记录日志",
+          "arrow_type": "none",
+          "on_click": "io.github.saltasmr.plugin.AsmrPlugin.diagnoseStatus"
+        },
+        {
+          "type": "switch",
+          "key": "network.systemProxy",
+          "title": "使用系统代理",
+          "summary": "通过系统代理访问 ASMR.ONE",
+          "default_value": true
+        },
+        {
+          "type": "list",
+          "key": "network.domain",
+          "title": "ASMR.ONE 域名",
+          "summary": "自动选择可用域名，或指定一个",
+          "entries": [
+            "自动",
+            "asmr.one",
+            "asmr-100.com",
+            "asmr-200.com",
+            "asmr-300.com"
+          ],
+          "entry_values": [
+            "auto",
+            "asmr.one",
+            "asmr-100.com",
+            "asmr-200.com",
+            "asmr-300.com"
+          ],
+          "default_value": "auto"
+        },
+        {
+          "type": "edittext",
+          "key": "network.proxyOverride",
+          "title": "手动代理地址",
+          "summary": "格式 127.0.0.1:7897，留空自动",
+          "default_value": ""
+        },
+        {
+          "type": "edittext",
+          "key": "catalog.pageSize",
+          "title": "每页作品数",
+          "summary": "每页显示的作品数量",
+          "default_value": "24"
+        },
+        {
+          "type": "list",
+          "key": "ui.gridColumns",
+          "title": "每行作品数",
+          "summary": "每行显示的作品数量（自动或固定列数）",
+          "entries": [
+            "自动",
+            "2 列",
+            "3 列",
+            "4 列",
+            "5 列",
+            "6 列"
+          ],
+          "entry_values": [
+            "auto",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6"
+          ],
+          "default_value": "auto"
+        },
+        {
+          "type": "list",
+          "key": "catalog.source",
+          "title": "默认来源",
+          "summary": "打开页面时显示的列表",
+          "entries": [
+            "最新",
+            "热门"
+          ],
+          "entry_values": [
+            "create_date",
+            "popular"
+          ],
+          "default_value": "create_date"
+        },
+        {
+          "type": "switch",
+          "key": "ui.detailFoldersCollapsed",
+          "title": "作品详情目录默认收起",
+          "summary": "进入作品时目录默认收起",
+          "default_value": true
+        },
+        {
+          "type": "switch",
+          "key": "ui.showAllFiles",
+          "title": "显示全部文件",
+          "summary": "在目录中显示图片、PDF 等全部文件",
+          "default_value": true
+        },
+        {
+          "type": "list",
+          "key": "cache.maxMb",
+          "title": "缓存上限",
+          "summary": "本地缓存上限；「不缓存」表示关闭，无上限不自动清理",
+          "entries": [
+            "不缓存",
+            "250 MB",
+            "500 MB",
+            "1 GB",
+            "2 GB",
+            "4 GB",
+            "8 GB",
+            "无上限"
+          ],
+          "entry_values": [
+            "0",
+            "250",
+            "500",
+            "1024",
+            "2048",
+            "4096",
+            "8192",
+            "-1"
+          ],
+          "default_value": "1024"
+        },
+        {
+          "type": "button",
+          "title": "清理缓存",
+          "summary": "删除已缓存的音频和图片",
+          "arrow_type": "none",
+          "on_click": "io.github.saltasmr.plugin.AsmrPlugin.clearCache"
+        },
+        {
+          "type": "edittext",
+          "key": "download.dir",
+          "title": "下载目录",
+          "summary": "作品下载保存位置，留空每次选择",
+          "default_value": ""
+        },
+        {
+          "type": "list",
+          "key": "download.concurrency",
+          "title": "同时下载数",
+          "summary": "同时下载的任务数量",
+          "entries": [
+            "1 个任务",
+            "2 个任务",
+            "3 个任务",
+            "4 个任务",
+            "5 个任务"
+          ],
+          "entry_values": [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5"
+          ],
+          "default_value": "3"
+        }
+      ]
+    }
+  ]
+}
