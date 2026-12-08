@@ -1,9 +1,9 @@
-# 账号登录 与 ASMR.ONE 字幕歌词（0.2.7）
+# 账号登录 与 ASMR.ONE 字幕歌词（0.2.8）
 
 本文说明 Salt ASMR One 的登录与歌词功能的技术契约，包括账号登录、ASMR.ONE 字幕转 Salt 歌词、
 跨目录字幕匹配、手动选择字幕、本地字幕歌词，以及弱网下的详情缓存。
 
-当前版本：**0.2.7**。
+当前版本：**0.2.8**。
 
 > 约束：`host/`、`transport/`、`playback/` 与播放链路语义保持不变；密码不落盘、不进日志、
 > 不进任何异常文案。
@@ -413,7 +413,7 @@ $root = 'D:\DSH\新建文件夹\Salt-Asmr-One'
 & "$jdk\bin\java.exe" -Dfile.encoding=UTF-8 -cp "build\test-classes-auth\test-classes;build\test-classes-auth\main-classes;$hostPkg" io.github.saltasmr.test.LyricsManualSelectionContractTest
 ```
 
-0.2.7 登录 / 歌词检查结果：`AsmrAuthContractTest` 65 / 0、`LyricsConverterContractTest` 63 / 0、`LyricsManualSelectionContractTest` 49 / 0、`LyricsLocalOfflineContractTest` 53 / 0、`DetailCacheContractTest` 47 / 0、`AsmrLoginLiveProbe` 15 / 0、`AsmrLyricsLiveProbe` 14 / 0；整包验证 PASS 1502 / FAIL 0。
+0.2.8 登录 / 歌词检查结果：`AsmrAuthContractTest` 65 / 0、`LyricsConverterContractTest` 63 / 0、`LyricsManualSelectionContractTest` 49 / 0、`LyricsLocalOfflineContractTest` 53 / 0、`DetailCacheContractTest` 47 / 0、`AsmrLoginLiveProbe` 15 / 0、`AsmrLyricsLiveProbe` 14 / 0；整包验证 PASS 1642 / FAIL 0。
 
 ---
 

@@ -1,10 +1,10 @@
-# Salt ASMR One 宿主 ABI 与播放底层报告（0.2.7）
+# Salt ASMR One 宿主 ABI 与播放底层报告（0.2.8）
 
 本报告记录 Salt 1.20.0（Windows / Steam）宿主编解读取、反射 ABI、`CLASS_TRANSFORM` Hook、
 回环 Range 传输与 `HostPlayback` 播放端口的技术契约与实测结论，以及移植参考实现
 （Salt Extend Online, GPL-3.0）时保留的差异与风险。
 
-- 适用插件版本：**0.2.7**
+- 适用插件版本：**0.2.8**
 - 目标宿主：Salt Player for Windows **1.20.0 / Steam**
 - 实现入口：`io.github.saltasmr.host.HostPlayback#open(BooleanSupplier, HookRegistrar[, UpstreamProxy])`
 - 公开契约：`playback/AsmrPlayback`、`media/AsmrMedia` 签名保持不变
@@ -17,8 +17,8 @@
 | 归档 SHA-256 | `b84d89e497ad379bdb4649b789cf384ced44cd3253cc69815239150f388fd9ac`，与 `profile.packageSha256` 一致 |
 | profile class 指纹 | `class.*` 恰好 20 项，20/20 类文件 SHA-256 全部匹配 |
 | ABI 反射校验 | 20/20 类 + 全部原生入口签名通过 |
-| `build.ps1` | 60 Java + 3 Kotlin/Compose + 4 资源；`plugin-io.github.saltasmr.asmrone-0.2.7.spmod`（971,942 字节 / 949.2 KB）；exit 0 |
-| `verify.ps1` | PASS 1502 / FAIL 0（`ALL CHECKS PASSED`） |
+| `build.ps1` | 60 Java + 5 Kotlin/Compose + 4 资源；`plugin-io.github.saltasmr.asmrone-0.2.8.spmod`（999,482 字节 / 976.1 KB）；exit 0 |
+| `verify.ps1` | PASS 1642 / FAIL 0（`ALL CHECKS PASSED`） |
 | `HostAbiProbe` | 157 / 0（profile / ABI / 拦截器 / 回环 / 代理 / 登录鉴权 / 退出清理 / 媒体缓存 / 本地播放与封面） |
 | 媒体磁盘缓存 | `MediaDiskCache`：音频区间 + 图片共用单预算；0=关闭 / -1=无上限 / 正数=LRU 限额；跨重启复用 |
 | 本地播放 | `playLocal(List<AsmrLocalTrack>, int)`：本地音频直入宿主队列，无 loopback / lease / 在线拦截 |
@@ -449,7 +449,7 @@ cd D:\DSH\新建文件夹\Salt-Asmr-One
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-- 0.2.7 构建：60 Java + 3 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.7.spmod`（971,942 字节 / 949.2 KB），exit 0。
+- 0.2.8 构建：60 Java + 5 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.8.spmod`（999,482 字节 / 976.1 KB），exit 0。
 - 最终 `.spmod` 包含：`classes/host-profiles/windows-steam-1.20.0.properties`、
   `classes/host-profiles/windows-steam-1.20.0-ui.properties`、`classes/preference_config.json`、
   `classes/META-INF/extensions.idx`、`classes/META-INF/MANIFEST.MF`。
@@ -462,7 +462,7 @@ cd D:\DSH\新建文件夹\Salt-Asmr-One
 & "D:\DSH\新建文件夹\Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2\bin\java.exe" -cp "build\test-classes;build\classes;C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll" io.github.saltasmr.test.HostAbiProbe
 ```
 
-0.2.7 结果：build exit 0；HostAbiProbe 157 / 0；verify PASS 1502 / FAIL 0。探针分组：
+0.2.8 结果：build exit 0；HostAbiProbe 157 / 0；verify PASS 1642 / FAIL 0。探针分组：
 
 | 分组 | 检查项 |
 | --- | --- |

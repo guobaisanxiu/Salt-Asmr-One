@@ -570,6 +570,41 @@ public final class AsmrUiState {
         return required().reviewWorks(page);
     }
 
+    // ------------------------------------------------------------------
+    // v22：收藏 / 歌单作品的排序与仅字幕扩展（task-44）
+    // ------------------------------------------------------------------
+
+    /** v23：任意 order/sort 的列表/搜索请求（支持 price / nsfw 排序）。 */
+    public AsmrPage<AsmrWork> orderedPage(String keyword, int page, String order, String sort,
+                                          boolean subtitleOnly) throws IOException {
+        return required().orderedPage(keyword, page, order, sort, subtitleOnly);
+    }
+
+    /** v22：收藏接口是否支持排序 / 仅字幕。 */
+    public boolean reviewFilterAvailable() {
+        AsmrService current = service;
+        return current != null && current.supportsReviewFilter();
+    }
+
+    /** v22：歌单作品接口是否支持排序 / 仅字幕。 */
+    public boolean playlistWorksFilterAvailable() {
+        AsmrService current = service;
+        return current != null && current.supportsPlaylistWorksFilter();
+    }
+
+    /** v22：收藏列表 + 排序 / 仅字幕（旧后端自动回退旧签名）。 */
+    public AsmrPage<AsmrWork> reviewWorksFiltered(int page, String order, String sort,
+                                                 boolean subtitleOnly) throws IOException {
+        return required().reviewWorksFiltered(page, order, sort, subtitleOnly);
+    }
+
+    /** v22：歌单内作品 + 排序 / 仅字幕（旧后端自动回退旧签名）。 */
+    public AsmrPage<AsmrWork> playlistWorksFiltered(String playlistId, int page,
+                                                    String order, String sort,
+                                                    boolean subtitleOnly) throws IOException {
+        return required().playlistWorksFiltered(playlistId, page, order, sort, subtitleOnly);
+    }
+
     public List<AsmrService.PlaylistSummary> playlists(int page) throws IOException {
         return required().playlistSummaries(page);
     }
@@ -595,6 +630,21 @@ public final class AsmrUiState {
     public boolean marksAvailable() {
         AsmrService current = service;
         return current != null && current.supportsMarks();
+    }
+
+    /** v25（0.2.8）：取消收藏接口是否就绪。 */
+    public boolean favoriteRemovalAvailable() {
+        AsmrService current = service;
+        return current != null && current.supportsFavoriteRemoval();
+    }
+
+    /** v25（0.2.8）：作品音频总时长（秒，未知 0）。 */
+    public long workDuration(AsmrWork work) {
+        AsmrService current = service;
+        if (current == null || work == null) {
+            return 0L;
+        }
+        return current.workDuration(work);
     }
 
     public boolean playlistMembershipAvailable() {
@@ -637,6 +687,11 @@ public final class AsmrUiState {
 
     public void updateMarkStatus(long workId, String progress) throws IOException {
         required().updateMarkStatus(workId, progress);
+    }
+
+    /** v25（0.2.8）：取消收藏。 */
+    public void deleteReview(long workId) throws IOException {
+        required().deleteReview(workId);
     }
 
     public void addWorkToPlaylist(String playlistId, long workId) throws IOException {

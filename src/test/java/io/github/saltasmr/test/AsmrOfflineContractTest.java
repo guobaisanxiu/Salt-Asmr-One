@@ -98,6 +98,10 @@ public final class AsmrOfflineContractTest {
     private static final AtomicInteger tracksBadJsonHits = new AtomicInteger();
     private static final AtomicInteger flakyPngHits = new AtomicInteger();
 
+    /** v25 列表 GET 公共层重试测试计数器。 */
+    private static final AtomicInteger worksRetryOnceHits = new AtomicInteger();
+    private static final AtomicInteger works500FirstHits = new AtomicInteger();
+
     private static int apiPort;
     private static int cdnPort;
     private static String apiOrigin;
@@ -146,6 +150,7 @@ public final class AsmrOfflineContractTest {
             testCircleAndVaWorks();
             testCreatePlaylist();
             testMarkStatus();
+            testDeleteReview();
             testPlaylistMembershipOps();
             testDetailAllFiles();
             testDomainConfiguration();
@@ -214,6 +219,47 @@ public final class AsmrOfflineContractTest {
                             "<html>not json at all</html>".getBytes(StandardCharsets.UTF_8));
                 } else if (page == 888) {
                     sendJson(exchange, 200, "{\"works\":[" + workJson1() + "," + workJson2() + "]}");
+                } else if (page == 446) {
+                    // 服务端返回与请求不同的 currentPage/pageSize/totalCount，用于校验映射。
+                    sendJson(exchange, 200, worksJson(9, 25, 1000));
+                } else if (page == 449) {
+                    // v23：price 为数字字符串时也要解析。
+                    sendJson(exchange, 200, "{\"works\":[{\"id\":103,\"title\":\"作品C\","
+                            + "\"price\":\"550\",\"age_category_string\":\"general\"}],"
+                            + "\"pagination\":{\"currentPage\":1,\"pageSize\":5,\"totalCount\":1}}");
+                } else if (page == 450) {
+                    // v26：duration 为数字字符串时也要解析。
+                    sendJson(exchange, 200, "{\"works\":[{\"id\":104,\"title\":\"作品D\","
+                            + "\"duration\":\"1234\"}],"
+                            + "\"pagination\":{\"currentPage\":1,\"pageSize\":5,\"totalCount\":1}}");
+                } else if (page == 555) {
+                    // v25：首次响应先回 200 头再提前断体（模拟握手瞬断/连接中断），第二次成功。
+                    if (worksRetryOnceHits.incrementAndGet() == 1) {
+                        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+                        exchange.sendResponseHeaders(200, 100);
+                        OutputStream output = exchange.getResponseBody();
+                        try {
+                            output.write('{');
+                            output.flush();
+                        } catch (IOException ignored) {
+                            // 故意提前断开。
+                        } finally {
+                            try {
+                                output.close();
+                            } catch (IOException ignored) {
+                                // 故意提前断开。
+                            }
+                        }
+                        return;
+                    }
+                    sendJson(exchange, 200, worksJson(page, pageSize, 42));
+                } else if (page == 556) {
+                    // v25：首次 5xx，第二次成功。
+                    if (works500FirstHits.incrementAndGet() == 1) {
+                        sendJson(exchange, 500, "{\"error\":\"transient 500\"}");
+                        return;
+                    }
+                    sendJson(exchange, 200, worksJson(page, pageSize, 42));
                 } else if (page == 999) {
                     String huge = "{\"works\":[],\"pagination\":{},\"pad\":\"" + "x".repeat(9 * 1024 * 1024) + "\"}";
                     sendRaw(exchange, 200, "application/json; charset=utf-8",
@@ -245,7 +291,28 @@ public final class AsmrOfflineContractTest {
                     return;
                 }
                 Map<String, String> params = parseQuery(query);
-                sendJson(exchange, 200, worksJson(asInt(params.get("page"), 1), asInt(params.get("pageSize"), 20), 42));
+                if ("DELETE".equals(method)) {
+                    // 0.2.9 修正：DELETE /review?work_id=<id>（query 参数，不是路径段）。
+                    int workId = asInt(params.getOrDefault("work_id", ""), -1);
+                    if (workId == 404) {
+                        sendJson(exchange, 404, "{\"error\":\"未找到该音声\"}");
+                    } else if (workId == 500) {
+                        sendJson(exchange, 500, "{\"error\":\"delete failed\"}");
+                    } else if (workId <= 0) {
+                        sendJson(exchange, 500, "{\"error\":\"missing work_id\"}");
+                    } else {
+                        sendJson(exchange, 200, "{\"result\":true}");
+                    }
+                    return;
+                }
+                int page = asInt(params.get("page"), 1);
+                if (page == 444) {
+                    sendJson(exchange, 200, worksJsonNoTotal(444, 5));
+                } else if (page == 447) {
+                    sendJson(exchange, 200, worksJson(9, 25, 1000));
+                } else {
+                    sendJson(exchange, 200, worksJson(page, asInt(params.get("pageSize"), 20), 42));
+                }
                 return;
             }
             if (path.equals("/api/works/1683351") || path.equals("/api/works/1683352")) {
@@ -295,7 +362,14 @@ public final class AsmrOfflineContractTest {
                             + "\"error\":\"id: Invalid value\"}");
                     return;
                 }
-                sendJson(exchange, 200, worksJson(asInt(params.get("page"), 1), asInt(params.get("pageSize"), 20), 7));
+                int page = asInt(params.get("page"), 1);
+                if (page == 444) {
+                    sendJson(exchange, 200, worksJsonNoTotal(444, 5));
+                } else if (page == 447) {
+                    sendJson(exchange, 200, worksJson(9, 25, 1000));
+                } else {
+                    sendJson(exchange, 200, worksJson(page, asInt(params.get("pageSize"), 20), 7));
+                }
                 return;
             }
             if (path.equals("/api/playlist/add-works-to-playlist")
@@ -554,12 +628,20 @@ public final class AsmrOfflineContractTest {
                 + ",\"totalCount\":" + totalCount + "}}";
     }
 
+    /** v22 分页缺失测试：只有 currentPage/pageSize，没有 totalCount（totalCount 应为 -1）。 */
+    private static String worksJsonNoTotal(int currentPage, int pageSize) {
+        return "{\"works\":[" + workJson1() + "," + workJson2() + "]"
+                + ",\"pagination\":{\"currentPage\":" + currentPage
+                + ",\"pageSize\":" + pageSize + "}}";
+    }
+
     private static String workJson1() {
         return "{\"id\":101,\"title\":\"作品A\",\"name\":\"社团A\",\"circle_id\":" + CIRCLE_ID + ","
                 + "\"source_id\":\"RJ01683351\",\"source_type\":\"DLSITE\","
                 + "\"nsfw\":true,"
                 + "\"release\":\"2025-01-02\",\"create_date\":\"2025-02-03\",\"dl_count\":7,"
                 + "\"rate_average_2dp\":4.5,\"has_subtitle\":true,"
+                + "\"price\":330,\"age_category_string\":\"adult\",\"duration\":2717,"
                 + "\"circle\":{\"id\":" + CIRCLE_ID + ",\"name\":\"社团A\",\"source_type\":\"DLSITE\"},"
                 + "\"vas\":[{\"id\":\"" + VA_UUID + "\",\"name\":\"声优A\"}],"
                 + "\"tags\":[{\"name\":\"标签A\",\"i18n\":{\"zh-cn\":{\"name\":\"中文标签\"}}},"
@@ -694,11 +776,30 @@ public final class AsmrOfflineContractTest {
             AsmrTestSupport.checkEquals("", second.sourceType(), "缺 source_type 时为空串");
             AsmrTestSupport.checkEquals(0L, second.circleId(), "缺 circle_id 时为 0");
             AsmrTestSupport.check(second.voiceActors().isEmpty(), "缺 vas 时 voiceActors 为空列表");
+            // v23：price / ageCategory
+            AsmrTestSupport.checkEquals(330L, first.price(), "price 数字解析");
+            AsmrTestSupport.checkEquals("adult", first.ageCategory(), "age_category_string 解析");
+            AsmrTestSupport.checkEquals(-1L, second.price(), "缺 price 回退 -1");
+            AsmrTestSupport.checkEquals("", second.ageCategory(), "缺 age_category_string 回退空串");
+            // v26：duration
+            AsmrTestSupport.checkEquals(2717L, first.duration(), "duration 数字解析（秒）");
+            AsmrTestSupport.checkEquals(-1L, second.duration(), "缺 duration 回退 -1");
+            AsmrWork legacy19 = new AsmrWork(1L, "t", "c", List.of(), "u", "u", "", "", 0L, 0d,
+                    false, false, List.of("v"), "", "", 0L, List.of(), 330L, "adult");
+            AsmrTestSupport.checkEquals(-1L, legacy19.duration(), "旧 19 参构造器 duration 默认 -1");
+            AsmrWork legacy17 = new AsmrWork(1L, "t", "c", List.of(), "u", "u", "", "", 0L, 0d,
+                    false, false, List.of("v"), "", "", 0L, List.of());
+            AsmrTestSupport.checkEquals(-1L, legacy17.price(), "旧 17 参构造器 price 默认 -1");
+            AsmrTestSupport.checkEquals("", legacy17.ageCategory(), "旧 17 参构造器 ageCategory 默认空串");
+            AsmrTestSupport.checkEquals(-1L, legacy17.duration(), "旧 17 参构造器 duration 默认 -1");
             AsmrWork legacyWork = new AsmrWork(1L, "t", "c", List.of(), "u", "u", "", "", 0L, 0d,
                     false, false, List.of("v"));
             AsmrTestSupport.checkEquals("", legacyWork.sourceId(), "旧 13 参构造器 sourceId 默认空");
             AsmrTestSupport.checkEquals(0L, legacyWork.circleId(), "旧 13 参构造器 circleId 默认 0");
             AsmrTestSupport.check(legacyWork.voiceActors().isEmpty(), "旧 13 参构造器 voiceActors 默认空");
+            AsmrTestSupport.checkEquals(-1L, legacyWork.price(), "旧 13 参构造器 price 默认 -1");
+            AsmrTestSupport.checkEquals("", legacyWork.ageCategory(), "旧 13 参构造器 ageCategory 默认空串");
+            AsmrTestSupport.checkEquals(-1L, legacyWork.duration(), "旧 13 参构造器 duration 默认 -1");
             AsmrTestSupport.checkContains(apiQuery.get(), "page=2", "请求携带 page=2");
             AsmrTestSupport.checkContains(apiQuery.get(), "pageSize=5", "请求携带 pageSize=5");
             AsmrTestSupport.checkContains(apiQuery.get(), "subtitle=0", "请求携带 subtitle=0");
@@ -707,6 +808,23 @@ public final class AsmrOfflineContractTest {
             AsmrTestSupport.checkEquals(AsmrApi.USER_AGENT, apiUserAgent.get(), "显式 User-Agent");
             AsmrTestSupport.checkEquals("application/json", apiAccept.get(), "JSON 请求 Accept");
             AsmrTestSupport.check(apiAuthorization.get() == null, "匿名请求不带 Authorization");
+
+            // v23：price 为数字字符串时同样解析
+            AsmrPage<AsmrWork> priceString = api.works(449, 5, "create_date", "desc");
+            AsmrWork stringPriced = priceString.items().get(0);
+            AsmrTestSupport.checkEquals(550L, stringPriced.price(), "price 数字字符串解析");
+            AsmrTestSupport.checkEquals("general", stringPriced.ageCategory(), "age_category_string general");
+
+            // v26：duration 为数字字符串时同样解析
+            AsmrPage<AsmrWork> durationString = api.works(450, 5, "create_date", "desc");
+            AsmrTestSupport.checkEquals(1234L, durationString.items().get(0).duration(),
+                    "duration 数字字符串解析（秒）");
+
+            // v22 分页映射：currentPage/pageSize 用服务端返回值（不是请求值）
+            AsmrPage<AsmrWork> mapped = api.works(446, 5, "create_date", "desc");
+            AsmrTestSupport.checkEquals(9, mapped.page(), "pagination.currentPage 映射服务端值");
+            AsmrTestSupport.checkEquals(25, mapped.pageSize(), "pagination.pageSize 映射服务端值");
+            AsmrTestSupport.checkEquals(1000L, mapped.totalCount(), "pagination.totalCount 映射服务端值");
         } catch (IOException e) {
             AsmrTestSupport.fail("works 解析失败", e.toString());
         }
@@ -827,6 +945,9 @@ public final class AsmrOfflineContractTest {
             AsmrTestSupport.checkEquals("RJ01683351", detail.work().sourceId(), "详情复用 sourceId");
             AsmrTestSupport.checkEquals(CIRCLE_ID, detail.work().circleId(), "详情复用 circleId");
             AsmrTestSupport.checkEquals(1, detail.work().voiceActors().size(), "详情复用声优 id 列表");
+            AsmrTestSupport.checkEquals(330L, detail.work().price(), "详情复用 price");
+            AsmrTestSupport.checkEquals(2717L, detail.work().duration(), "详情复用 duration");
+            AsmrTestSupport.checkEquals("adult", detail.work().ageCategory(), "详情复用 ageCategory");
             AsmrTestSupport.checkEquals(1, detail.audioFiles().size(), "详情音频来自 tracks");
         } catch (IOException e) {
             AsmrTestSupport.fail("详情缓存复用失败", e.toString());
@@ -984,6 +1105,37 @@ public final class AsmrOfflineContractTest {
                 AsmrTestSupport.checkContains(apiQuery.get(), "order=updated_at", "review 请求 order=updated_at");
                 AsmrTestSupport.checkContains(apiQuery.get(), "sort=desc", "review 请求 sort=desc");
                 AsmrTestSupport.checkEquals("Bearer " + AUTH_TOKEN, apiAuthorization.get(), "review 携带 Bearer token");
+
+                // v22: review(..., order, sort, subtitleOnly) 参数下推
+                AsmrPage<AsmrWork> filtered = api.review(2, 5, "release", "asc", true);
+                AsmrTestSupport.checkEquals(42L, filtered.totalCount(), "筛选 review totalCount");
+                AsmrTestSupport.checkContains(apiQuery.get(), "order=release", "筛选 review order=release");
+                AsmrTestSupport.checkContains(apiQuery.get(), "sort=asc", "筛选 review sort=asc");
+                AsmrTestSupport.checkContains(apiQuery.get(), "subtitle=1", "筛选 review subtitle=1");
+                AsmrTestSupport.checkContains(apiQuery.get(), "page=2", "筛选 review page=2");
+                AsmrTestSupport.checkContains(apiQuery.get(), "pageSize=5", "筛选 review pageSize=5");
+
+                api.review(2, 5, null, null, false);
+                AsmrTestSupport.checkContains(apiQuery.get(), "order=updated_at", "空 order 回退 updated_at");
+                AsmrTestSupport.checkContains(apiQuery.get(), "sort=desc", "空 sort 回退 desc");
+                AsmrTestSupport.check(!apiQuery.get().contains("subtitle="),
+                        "subtitleOnly=false 不发送 subtitle（保持旧请求形状）");
+
+                api.review(1, 5, "release date", "desc", false);
+                AsmrTestSupport.checkContains(apiQuery.get(), "order=release%20date",
+                        "order 参数 URL 编码");
+
+                // 分页：服务端返回的 page/pageSize 优先，缺失 totalCount 回退 -1
+                AsmrPage<AsmrWork> mapped = api.review(447, 5);
+                AsmrTestSupport.checkEquals(9, mapped.page(), "review 分页 currentPage 映射");
+                AsmrTestSupport.checkEquals(25, mapped.pageSize(), "review 分页 pageSize 映射");
+                AsmrTestSupport.checkEquals(1000L, mapped.totalCount(), "review 分页 totalCount 映射");
+                AsmrPage<AsmrWork> noTotal = api.review(444, 5);
+                AsmrTestSupport.checkEquals(2, noTotal.items().size(), "缺 totalCount 时仍解析当前页 2 条");
+                AsmrTestSupport.checkEquals(-1L, noTotal.totalCount(),
+                        "缺 totalCount 回退 -1（不用当页条数冒充）");
+                AsmrTestSupport.checkEquals(444, noTotal.page(), "缺 totalCount 时 page 仍为服务端值");
+                AsmrTestSupport.checkEquals(5, noTotal.pageSize(), "缺 totalCount 时 pageSize 仍为服务端值");
             }
         } catch (Exception e) {
             AsmrTestSupport.fail("review 路径失败", e.toString());
@@ -1048,6 +1200,36 @@ public final class AsmrOfflineContractTest {
                 AsmrTestSupport.checkContains(apiQuery.get(), "page=2", "歌单作品请求 page");
                 AsmrTestSupport.checkContains(apiQuery.get(), "pageSize=5", "歌单作品请求 pageSize");
                 AsmrTestSupport.checkEquals("Bearer " + AUTH_TOKEN, apiAuthorization.get(), "playlistWorks 携带 token");
+
+                // v22: 可选 order/sort/subtitle 参数
+                AsmrPage<AsmrWork> filtered = api.playlistWorks(PLAYLIST_UUID, 2, 5, "updated_at", "desc", true);
+                AsmrTestSupport.checkEquals("/api/playlist/get-playlist-works", apiRawPath.get(),
+                        "筛选后路径不变");
+                AsmrTestSupport.checkContains(apiQuery.get(), "id=" + PLAYLIST_UUID, "筛选后仍带 UUID id");
+                AsmrTestSupport.checkContains(apiQuery.get(), "order=updated_at", "playlistWorks order 下推");
+                AsmrTestSupport.checkContains(apiQuery.get(), "sort=desc", "playlistWorks sort 下推");
+                AsmrTestSupport.checkContains(apiQuery.get(), "subtitle=1", "playlistWorks subtitle=1");
+                AsmrTestSupport.checkEquals(2, filtered.items().size(), "筛选 playlistWorks 解析");
+
+                api.playlistWorks(PLAYLIST_UUID, 2, 5);
+                AsmrTestSupport.check(!apiQuery.get().contains("order="), "旧重载不发送 order");
+                AsmrTestSupport.check(!apiQuery.get().contains("sort="), "旧重载不发送 sort");
+                AsmrTestSupport.check(!apiQuery.get().contains("subtitle="), "旧重载不发送 subtitle");
+
+                api.playlistWorks(PLAYLIST_UUID, 3, 5, " dl_count ", "asc", false);
+                AsmrTestSupport.checkContains(apiQuery.get(), "order=dl_count", "order trim 后下推");
+                AsmrTestSupport.checkContains(apiQuery.get(), "sort=asc", "sort 下推");
+                AsmrTestSupport.check(!apiQuery.get().contains("subtitle="), "subtitleOnly=false 不发送");
+
+                // 分页：服务端返回的 page/pageSize 优先，缺失 totalCount 回退 -1
+                AsmrPage<AsmrWork> mapped = api.playlistWorks(PLAYLIST_UUID, 447, 5);
+                AsmrTestSupport.checkEquals(9, mapped.page(), "playlistWorks 分页 currentPage 映射");
+                AsmrTestSupport.checkEquals(25, mapped.pageSize(), "playlistWorks 分页 pageSize 映射");
+                AsmrTestSupport.checkEquals(1000L, mapped.totalCount(), "playlistWorks 分页 totalCount 映射");
+                AsmrPage<AsmrWork> noTotal = api.playlistWorks(PLAYLIST_UUID, 444, 5);
+                AsmrTestSupport.checkEquals(2, noTotal.items().size(), "playlistWorks 缺 totalCount 仍解析当前页");
+                AsmrTestSupport.checkEquals(-1L, noTotal.totalCount(),
+                        "playlistWorks 缺 totalCount 回退 -1");
 
                 Throwable invalid = AsmrTestSupport.checkThrows(AsmrException.class,
                         () -> api.playlistWorks("1", 1, 5), "非 UUID id 返回 400");
@@ -1250,6 +1432,64 @@ public final class AsmrOfflineContractTest {
             AsmrTestSupport.checkEquals("回查歌单", replayed.name(), "回查歌单名");
         } catch (Exception e) {
             AsmrTestSupport.fail("创建歌单失败", e.toString());
+        }
+    }
+
+    private static void testDeleteReview() {
+        AsmrTestSupport.section("取消收藏 DELETE /review?work_id=<id>（0.2.9）");
+        AsmrApi anonymous = new AsmrApi(apiBase, null, false, 5000);
+        try {
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> anonymous.deleteReview(321), "匿名 deleteReview 抛 AsmrException");
+            if (thrown instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(401, exception.statusCode(), "匿名 deleteReview 状态码 401");
+                AsmrTestSupport.checkContains(String.valueOf(exception.getMessage()), "需要登录",
+                        "匿名 deleteReview 中文提示");
+            }
+            AsmrTestSupport.checkThrows(IllegalArgumentException.class,
+                    () -> anonymous.deleteReview(0), "非法作品 ID 本地拒绝");
+        } finally {
+            anonymous.close();
+        }
+        try (AsmrApi api = new AsmrApi(apiBase, AUTH_TOKEN, false, 5000)) {
+            int before = apiRequestCount.get();
+            api.deleteReview(321);
+            AsmrTestSupport.checkEquals("DELETE", apiMethod.get(), "deleteReview 方法 DELETE");
+            AsmrTestSupport.checkEquals("/api/review", apiRawPath.get(),
+                    "deleteReview 路径 /review（query 参数，不是路径段）");
+            AsmrTestSupport.checkContains(apiQuery.get(), "work_id=321", "deleteReview query work_id=321");
+            AsmrTestSupport.check(!apiRawPath.get().endsWith("/321"), "deleteReview 不再使用路径参数");
+            AsmrTestSupport.checkEquals("Bearer " + AUTH_TOKEN, apiAuthorization.get(),
+                    "deleteReview 携带 Bearer token");
+            AsmrTestSupport.checkEquals(before + 1, apiRequestCount.get(), "成功仅 1 次请求");
+
+            int notFoundBefore = apiRequestCount.get();
+            Throwable notFound = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.deleteReview(404), "404 deleteReview 抛 AsmrException");
+            if (notFound instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(404, exception.statusCode(), "deleteReview 404 状态码");
+            }
+            AsmrTestSupport.checkContains(apiQuery.get(), "work_id=404", "404 请求仍带 work_id=404");
+            AsmrTestSupport.checkEquals(notFoundBefore + 1, apiRequestCount.get(),
+                    "deleteReview 404 不重试（仅 1 次请求）");
+
+            int serverErrorBefore = apiRequestCount.get();
+            Throwable serverError = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.deleteReview(500), "5xx deleteReview 抛 AsmrException");
+            if (serverError instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(500, exception.statusCode(), "deleteReview 5xx 状态码");
+            }
+            AsmrTestSupport.checkEquals(serverErrorBefore + 1, apiRequestCount.get(),
+                    "deleteReview 5xx 不重试（DELETE 不走 GET 重试层）");
+
+            int invalidBefore = apiRequestCount.get();
+            AsmrTestSupport.checkThrows(IllegalArgumentException.class,
+                    () -> api.deleteReview(0), "token 态非法 ID 本地拒绝");
+            AsmrTestSupport.checkThrows(IllegalArgumentException.class,
+                    () -> api.deleteReview(-1), "负作品 ID 本地拒绝");
+            AsmrTestSupport.checkEquals(invalidBefore, apiRequestCount.get(), "非法 ID 不发请求");
+        } catch (Exception e) {
+            AsmrTestSupport.fail("deleteReview 路径失败", e.toString());
         }
     }
 
@@ -1631,6 +1871,45 @@ public final class AsmrOfflineContractTest {
             }
         } catch (Exception e) {
             AsmrTestSupport.fail("fetchBytes 重试路径失败", e.toString());
+        }
+
+        // 8) v25：列表 GET 公共层瞬态重试 1 次（/works 首次断连/5xx → 第二次成功）
+        try (AsmrApi api = new AsmrApi(apiBase, null, false, 5000)) {
+            int before = worksRetryOnceHits.get();
+            AsmrPage<AsmrWork> retried = api.works(555, 5, "create_date", "desc");
+            AsmrTestSupport.checkEquals(before + 2, worksRetryOnceHits.get(),
+                    "works 首次连接中断后重试 1 次成功（共 2 次请求）");
+            AsmrTestSupport.checkEquals(2, retried.items().size(), "列表重试成功后解析 2 条");
+            AsmrTestSupport.checkEquals(42L, retried.totalCount(), "列表重试成功 totalCount");
+
+            int before500 = works500FirstHits.get();
+            AsmrPage<AsmrWork> retried500 = api.works(556, 5, "create_date", "desc");
+            AsmrTestSupport.checkEquals(before500 + 2, works500FirstHits.get(),
+                    "works 首次 5xx 后重试 1 次成功（共 2 次请求）");
+            AsmrTestSupport.checkEquals(42L, retried500.totalCount(), "5xx 重试成功 totalCount");
+
+            int before404 = apiRequestCount.get();
+            AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.works(404, 5, "create_date", "desc"), "works 404 抛异常");
+            AsmrTestSupport.checkEquals(before404 + 1, apiRequestCount.get(),
+                    "列表 4xx 不重试（仅 1 次请求）");
+
+            int beforeParse = apiRequestCount.get();
+            AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.works(777, 5, "create_date", "desc"), "works 非 JSON 抛异常");
+            AsmrTestSupport.checkEquals(beforeParse + 1, apiRequestCount.get(),
+                    "列表 JSON 解析错误不重试（仅 1 次请求）");
+
+            int beforeExhaust = apiRequestCount.get();
+            Throwable exhausted = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> api.works(500, 5, "create_date", "desc"), "works 持续 5xx 抛异常");
+            AsmrTestSupport.checkEquals(beforeExhaust + 2, apiRequestCount.get(),
+                    "列表 5xx 耗尽后共 2 次请求（1 次重试）");
+            if (exhausted instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(500, exception.statusCode(), "5xx 状态码保留");
+            }
+        } catch (Exception e) {
+            AsmrTestSupport.fail("列表 GET 公共层重试路径失败", e.toString());
         }
     }
 

@@ -1,9 +1,9 @@
-# ASMR.ONE API 客户端说明（Salt ASMR One 0.2.7）
+# ASMR.ONE API 客户端说明（Salt ASMR One 0.2.8）
 
 本文记录 `io.github.saltasmr.asmr` 包的技术契约，以及对 `https://api.asmr.one/api` 的匿名只读实测
 结论。客户端为插件的作品列表、搜索、详情、封面、登录、收藏、歌单、下载和播放提供数据。
 
-当前版本：**0.2.7**。
+当前版本：**0.2.8**。
 
 ## 1. 代码位置与依赖
 
@@ -86,6 +86,9 @@
       "create_date": "2026-11-01",
       "dl_count": 53,
       "rate_average_2dp": 0,
+      "price": 330,
+      "age_category_string": "adult",
+      "duration": 2717,
       "has_subtitle": true,
       "vas": [{"id": "2072e5eb-...", "name": "雲八はち"}],
       "tags": [{"name": "纯爱/甜蜜", "i18n": {"zh-cn": {"name": "亲热/甜蜜"}}}],
@@ -115,9 +118,14 @@
 | `mainCoverUrl` / `thumbnailCoverUrl`（缺省退 `samCoverUrl`） | `coverUrl` / `thumbnailUrl` |
 | `release` / `create_date` / `dl_count` / `rate_average_2dp` / `nsfw` / `has_subtitle` | 同名字段 |
 | `source_id` / `source_type` / `circle_id` | `sourceId` / `sourceType` / `circleId` |
+| `price`（数字或数字字符串；缺失/未知） | `price`（long；缺失 **-1**） |
+| `age_category_string`（`adult` / `general` / `r15` 等；缺失） | `ageCategory`（缺失 **""**） |
+| `duration`（数字或数字字符串，单位秒；缺失） | `duration`（long；缺失 **-1**） |
 
-`AsmrWork` 是 17 组件 record，保留 13 参构造器（新字段默认空串 / 0 / 空列表）；`hasSourceId()`
-判断 RJ 号是否存在。
+`AsmrWork` 是 **20 组件** record（v26 在末尾追加 `duration`），保留 **19 / 17 / 13 参**
+兼容构造器（`duration=-1`、`price=-1`、`ageCategory=""`、更早字段默认空串 / 0 / 空列表）；
+`hasSourceId()` 判断 RJ 号是否存在。`price` / `duration` 解析兼容 JSON 数字与数字字符串
+（`longValue`）；`age_category_string` 只在字符串时读取，缺失回退空串。
 
 ## 4. 封面 URL 规则
 
@@ -201,9 +209,10 @@ public record AsmrWorkDetail(AsmrWork work,
 
 `AsmrWorkDetail.work` 需要完整的 `AsmrWork`，但 `GET /works/{id}` 匿名返回 401，因此：
 
-1. 本实例此前通过列表 / 搜索 / 收藏 / 歌单见过该作品时，复用那份完整快照（有界 LRU，最多 512 条）；
+1. 本实例此前通过列表 / 搜索 / 收藏 / 歌单见过该作品时，复用那份完整快照（有界 LRU，最多 512 条；
+   含 v23 的 `price` / `ageCategory`）；
 2. 否则用 tracks 节点上的 `workTitle` 合成最小元数据（id + title + 按 §4 规则拼的封面），
-   其它字段为空 / 0，不伪造数据。
+   其它字段为空 / 0，`price=-1`、`ageCategory=""`，不伪造数据。
 
 ## 6. 错误格式与异常
 
@@ -325,22 +334,41 @@ public void logout();         // 等价 setToken(null)，不访问网络
 ```java
 // 收藏（需登录；401 → 中文「需要登录」）
 public AsmrPage<AsmrWork> review(int page, int pageSize) throws IOException;
+// v22：排序 / 仅字幕（order 空 → updated_at，sort 空 → desc；subtitleOnly=true 才附加 subtitle=1）
+public AsmrPage<AsmrWork> review(int page, int pageSize, String order, String sort,
+                                 boolean subtitleOnly) throws IOException;
 
 // 我的歌单（需登录；返回当前页列表）
 public List<AsmrPlaylist> playlists(int page) throws IOException;
 
 // 歌单内作品（需登录；playlistId 是 UUID 字符串）
 public AsmrPage<AsmrWork> playlistWorks(String playlistId, int page, int pageSize) throws IOException;
+// v22：可选排序 / 仅字幕；order/sort 空白则不发送（走服务端默认），subtitleOnly=true 才附加 subtitle=1
+public AsmrPage<AsmrWork> playlistWorks(String playlistId, int page, int pageSize,
+                                        String order, String sort, boolean subtitleOnly) throws IOException;
 
 // 标记（PUT /review；progress 白名单 marked/listening/listened/replay/postponed）
 public void updateMarkStatus(long workId, String progress) throws IOException;
 public String markStatus(long workId) throws IOException;   // 未标记返回 null
+
+// v26：取消收藏（DELETE /review?work_id=<id>，需登录；成功 2xx 无返回）
+public void deleteReview(long workId) throws IOException;
 
 // 加入 / 移出歌单
 public void addWorkToPlaylist(String playlistId, long workId) throws IOException;
 public void removeWorkFromPlaylist(String playlistId, long workId) throws IOException;
 public List<PlaylistMembership> workPlaylistStatus(long workId, int page) throws IOException;
 ```
+
+`deleteReview`：**`DELETE /review?work_id=<id>`**（query 参数，不是路径段）带
+`Authorization: Bearer <token>`。官方 Web 前端依据（asmr.one `app.c5f7e7ac.js`）：
+`delete("/api/review", {params:{work_id:e}})`；添加/更新标记才是 `PUT /api/review` body
+`{work_id, rating, review_text, progress}`。实测匿名 `DELETE /review?work_id=1509597` →
+**401 `No authorization token was found`**（路由存在、需要登录）；旧写法
+`DELETE /review/1509597` → **404 `Cannot DELETE /api/review/1509597`**，不要再使用路径参数。
+2xx 视为成功（不解析响应体）；401/403 映射为
+既有中文「需要登录」`AsmrException`（保留状态码）；404/5xx 按既有错误映射；DELETE 不在 GET
+自动重试层内（避免重复删除）。
 
 记录类型：
 
@@ -356,6 +384,15 @@ public record PlaylistMembership(AsmrPlaylist playlist, boolean contains) {
 ```
 
 - 收藏返回与列表同构 `{works:[...],pagination:{...}}`；
+- **v22 参数通道**：`review(...,order,sort,subtitleOnly)` 固定发送
+  `&order=&sort=`（空值分别回退 `updated_at`/`desc`，URL 编码），`subtitleOnly=true` 才附加
+  `&subtitle=1`（false 不发送，保持旧请求形状）；`playlistWorks(...,order,sort,subtitleOnly)`
+  路径不变，仅在显式提供时附加 `&order=&sort=`，`subtitle=1` 同理。歌单端点匿名只返回 401，
+  服务端是否接受/生效这些参数无法实测；若被忽略，UI 需客户端排序/字幕过滤兜底。
+- **分页字段解析（v22 修正/验证）**：两接口与列表共用同一解析器，读取服务端
+  `pagination.currentPage` / `pageSize` / `totalCount`（JSON 数字按 Object 读取，不再因按字符串读
+  而回退成请求值）；`totalCount` 缺失 → **-1**，绝不用当页条数冒充。UI 页数用
+  `ceil(totalCount/pageSize)`；`totalCount<0` 时显示为未知/用 `hasNext()`。
 - 歌单 id 必须是 UUID 字符串；`playlistWorks("__SYS_PLAYLIST_LIKED", ...)` 会 400，哨兵只用于
   展示层名称映射（「我喜欢的」「我标记的」）；
 - `markStatus` 读取 `GET /works/{id}?v=2`，容错读取 `progress` / `markStatus` / `mark_status` /
@@ -489,7 +526,8 @@ RJ 搜索实测：`RJ01683351` totalCount 3（简中 / 繁中 / 日文原版）�
 
 ## 15. 重试与域名回退
 
-`detail` 与 `fetchBytes` 对瞬态网络错误做轻量重试，提高弱网下详情 / 歌词 / 字幕获取成功率。
+`detail`、`fetchBytes` 与公共 JSON 请求层对瞬态网络错误做轻量重试，提高弱网下浏览 / 详情 /
+歌词 / 字幕获取成功率。
 
 ### 15.1 detail
 
@@ -510,7 +548,27 @@ RJ 搜索实测：`RJ01683351` totalCount 3（简中 / 繁中 / 日文原版）�
 - HTTP 4xx、非法 URL、响应过大不重试；
 - 用于歌词 / 封面 / 图片等小文件；大文件使用 `downloadTo`（自带 Range 续传）。
 
-### 15.3 诊断
+### 15.3 公共 JSON 请求层（列表 / 收藏 / 歌单等）
+
+所有经统一入口 `executeApi` 的 JSON 请求（`works` / `search` / `popular` / `review` /
+`playlistWorks` / `playlists` / `markStatus` 等）在**首次失败且属于瞬态错误**时：
+
+- 仅对 **GET** 方法重试（POST/PUT 如登录、标记、创建歌单不重试，避免副作用重复执行）；
+- 最多重试 **1 次**（总 2 次），间隔 300ms；
+- 重试只对**当前 endpoint** 再发一次（不会在 auto 模式下再跑一整轮候选域）；
+- 4xx、响应体过大、JSON 解析错误不重试（解析发生在请求成功之后，不在本层）。
+
+实际最大网络尝试数：
+
+| 场景 | 最大尝试次数 |
+| --- | --- |
+| 固定域名（自定义 base / 显式 setDomain）GET | 2（首发 + 1 次重试） |
+| auto 模式 GET | 候选域数（首次整轮故障切换，默认 4）+ 1 次重试 |
+| `detail()` | 3（当前域）+ 其它候选域各 1（默认 3+3=6）；不走本层，**不叠加** |
+| `fetchBytes()` | 2；不走本层，**不叠加** |
+| `downloadTo()` | 3 次（带 Range 续传，独立策略） |
+
+### 15.4 诊断
 
 ```java
 // 可选：把诊断串接到插件 logger（默认不输出）
@@ -524,10 +582,12 @@ public String lastDetailDiagnostics();
 只包含尝试次数、域名 host[:port] 与回退域名；不包含 token、完整 URL、路径、查询串、请求体、
 响应体。sink 抛异常会被吞掉，不影响请求结果。
 
-### 15.4 边界
+### 15.5 边界
 
-1. 重试只加在 `detail` 与 `fetchBytes`；列表 / 搜索 / 收藏等仍使用域名级故障切换。
-2. 持续失败时 detail 最多增加约 1.1s 延迟（300+800ms）再加回退请求；页面在后台线程调用。
+1. 重试分三层且互不嵌套：公共 JSON 层（GET 1 次重试）、`detail`（当前域 3 次 + 候选域回退）、
+   `fetchBytes`（1 次重试）；`downloadTo` 自带 Range 续传。
+2. 持续失败时 detail 最多增加约 1.1s 延迟（300+800ms）再加回退请求；公共 JSON 层最多增加
+   300ms；页面应在后台线程调用。
 3. 回退成功不会切换用户当前域名选择；若该域名持续故障，后续 detail 仍先重试当前域再回退。
 4. 瞬态判定基于状态码 / 异常类型 / 短消息关键词；未知异常按非瞬态快速失败，可通过
    `lastDetailDiagnostics()` 观察 attempts。
@@ -560,7 +620,8 @@ public String lastDetailDiagnostics();
 完整文件树 / 收藏歌单 401 / 下载字段 / RJ 搜索 / 社团声优浏览 / 创建歌单 401）与
 `AsmrLoginLiveProbe`（错误密码 → 401，不含密码）。
 
-0.2.7 测试结果：`AsmrJsonContractTest` 88 / 0、`AsmrOfflineContractTest` 452 / 0、`AsmrProxyContractTest` 37 / 0、`AsmrAuthContractTest` 65 / 0、`AsmrApiLiveProbe` 148 / 0；整包验证 PASS 1502 / FAIL 0。
+0.2.8 测试结果：`AsmrJsonContractTest` 88 / 0、`AsmrOfflineContractTest` 540 / 0、`AsmrProxyContractTest` 37 / 0、`AsmrAuthContractTest` 65 / 0、`AsmrApiLiveProbe` 165 / 0；整包验证 PASS 1642 / FAIL 0。
+
 
 ## 17. 已知风险
 

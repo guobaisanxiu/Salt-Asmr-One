@@ -1,4 +1,4 @@
-# 插件外壳、配置与独立预览（0.2.7）
+# 插件外壳、配置与独立预览（0.2.8）
 
 本文说明 Salt ASMR One 的插件入口（`AsmrPlugin`）、配置读取（`AsmrConfig`）、运行时服务
 （`AsmrService`）与独立预览窗口（`AsmrWindow`）。页面使用说明见 [NATIVE_UI.md](NATIVE_UI.md)；
@@ -6,7 +6,7 @@
 
 - 插件 ID：`io.github.saltasmr.asmrone`
 - 主类：`io.github.saltasmr.plugin.AsmrPlugin`（`Plugin-Class`）
-- 版本：**0.2.7**
+- 版本：**0.2.8**
 - 权限：`class-transform`（页面与播放）；不申请快捷键或曲库权限
 
 ## 1. 文件
@@ -119,10 +119,10 @@ $root = 'D:\DSH\新建文件夹\Salt-Asmr-One'
 
 ## 6. 构建与验证
 
-- `build.ps1`：产物 `build/libs/plugin-io.github.saltasmr.asmrone-0.2.7.spmod`。
-- 0.2.7 构建：60 Java + 3 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.7.spmod`（971,942 字节 / 949.2 KB），exit 0。
-- 0.2.7 验证：PASS 1502 / FAIL 0（HostAbiProbe 157、AsmrOfflineContractTest 452、DetailCacheContractTest 47、PluginHarnessTest 63 checks 等全部通过）。
-- Manifest：`Plugin-Version: 0.2.7`、`Plugin-Provider: GuoMr`、中文 `Plugin-Description`、
+- `build.ps1`：产物 `build/libs/plugin-io.github.saltasmr.asmrone-0.2.8.spmod`。
+- 0.2.8 构建：60 Java + 5 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.8.spmod`（999,482 字节 / 976.1 KB），exit 0。
+- 0.2.8 验证：PASS 1642 / FAIL 0（HostAbiProbe 157、AsmrOfflineContractTest 540、DetailCacheContractTest 47、PluginHarnessTest 63 checks 等全部通过）。
+- Manifest：`Plugin-Version: 0.2.8`、`Plugin-Provider: GuoMr`、中文 `Plugin-Description`、
   `Plugin-Open-Source-Url: https://github.com/guobaisanxiu/Salt-Asmr-One`、
   `Plugin-Permissions: class-transform`、`Plugin-Has-Config: true`。
 

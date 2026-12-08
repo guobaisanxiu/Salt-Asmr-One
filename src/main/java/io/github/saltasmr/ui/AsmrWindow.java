@@ -97,7 +97,6 @@ public final class AsmrWindow extends JFrame {
     private final JTextArea detailTitle = new JTextArea(2, 24);
     private final JTextArea detailMeta = new JTextArea(5, 24);
     private final JButton playAllButton = new JButton("播放全部");
-    private final JButton playSelectedButton = new JButton("播放选中");
     private final JButton refreshDetailButton = new JButton("刷新详情");
 
     private JSplitPane splitPane;
@@ -176,7 +175,6 @@ public final class AsmrWindow extends JFrame {
             }
         });
         playAllButton.addActionListener(event -> playAll());
-        playSelectedButton.addActionListener(event -> playSelected());
         accountButton.addActionListener(event -> onAccountButton());
         refreshDetailButton.addActionListener(event -> {
             AsmrWorkDetail detail = currentDetail;
@@ -370,7 +368,6 @@ public final class AsmrWindow extends JFrame {
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         buttons.add(playAllButton);
-        buttons.add(playSelectedButton);
         buttons.add(refreshDetailButton);
         panel.add(buttons, BorderLayout.SOUTH);
         return panel;
@@ -585,7 +582,6 @@ public final class AsmrWindow extends JFrame {
 
     private void setDetailControlsEnabled(boolean enabled) {
         playAllButton.setEnabled(enabled);
-        playSelectedButton.setEnabled(enabled);
         refreshDetailButton.setEnabled(enabled);
     }
 
@@ -599,19 +595,6 @@ public final class AsmrWindow extends JFrame {
             return;
         }
         playAt(0);
-    }
-
-    private void playSelected() {
-        if (currentDetail == null) {
-            setStatus("请先选择要播放的作品。");
-            return;
-        }
-        int selectedIndex = audioList.getSelectedIndex();
-        if (selectedIndex < 0) {
-            setStatus("请先在右侧选择要播放的音频文件。");
-            return;
-        }
-        playAt(selectedIndex);
     }
 
     private void playAt(int startIndex) {

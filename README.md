@@ -2,23 +2,24 @@
 
 在 Salt Player for Windows（SPW）中打开 ASMR.ONE 页面，浏览、搜索并播放 ASMR.ONE 音声作品。
 
-- 当前版本：**0.2.7**
+- 当前版本：**0.2.8**
 - 平台：Windows；Salt Player for Windows（SPW）1.20.0
 - 入口：SPW 侧边栏的 ASMR.ONE 图标，或插件配置页的「打开 ASMR.ONE」
 
 ## 功能
 
 - **ASMR.ONE 页面**：在 SPW 侧边栏打开 ASMR.ONE 页面，界面跟随 Salt 的深色 / 浅色主题。
-- **作品浏览**：查看最新 / 热门列表，支持上一页、下一页和输入页码跳转。
-- **搜索与筛选**：按作品名、社团、声优或 RJ 号搜索，并可选择排序、方向和只看带字幕作品。
-- **作品详情**：查看封面、标题、社团、声优、标签、评分和发布信息。
+- **作品浏览**：查看最新 / 热门列表，搜索框、搜索 / 筛选 / 最新 / 热门 / 上一页 / 下一页 / 跳转 + 页码框同一行；页码 / 总数统一显示在状态行。
+- **搜索与筛选**：按作品名、社团、声优或 RJ 号搜索；筛选行默认收起，支持六项排序（最新收录 / 发售日期 / 销量 / 价格 / 评价 / 年龄分级）、顺序 / 倒序和只看带字幕。评价只能倒序、年龄分级只能顺序；浏览 / 收藏 / 歌单的筛选互不影响。
+- **作品详情**：查看封面、标题、社团、声优、标签、评分、销量、价格、年龄分级和发布信息；年龄与「含字幕」徽标在 RJ 行内、DLsite 链接右侧，价格与销量同一行，行尾显示音频总时长（`X.Xh`）。
+- **标签关联搜索**：详情页（在线与本地）的标签是可点击 chip，点击后按该标签发起关联搜索，可返回原作品详情。
+- **作品卡片**：封面右下角显示发售日期，信息按标题 → 社团 → 声优 → 标签排列，并显示年龄分级与字幕标记，右侧显示音频总时长。
 - **文件夹层级**：按 ASMR.ONE 原始目录树展示音频、字幕、图片等文件，可展开 / 收起。
 - **单曲与整单播放**：点击单个音频立即播放，也可以按作品顺序播放全部。
 - **Salt 原生播放队列**：播放使用 Salt 自己的队列、音量、音效、播放页、封面和下一首。
 - **账号登录**：在页面内使用 ASMR.ONE 用户名和密码登录，密码不保存到磁盘。
-- **收藏与歌单**：查看收藏，浏览和新建歌单，把作品加入或移出歌单。
+- **收藏与歌单**：查看收藏，浏览和新建歌单，把作品加入或移出歌单；详情操作行的「加入收藏/歌单」打开浮层（收藏置顶 + 歌单列表，不挤动布局），收藏项为勾选切换，已收藏可点击取消；收藏 / 歌单内作品支持翻页、排序与筛选（默认收起），从收藏 / 歌单 / 历史进入详情后「返回列表」回到原 Tab。
 - **历史浏览**：记录进入过详情的在线 / 已下载作品，网格回看并一键打开（本地仍存在时优先本地详情）；记录条数可配置，也可选「不记录」关闭。
-- **作品标记**：把作品标记为想听、在听、听过、重听或搁置。
 - **下载作品**：按原文件夹结构下载整部作品或单个文件，保存封面和信息索引。
 - **并行下载与进度**：同一作品可并行下载多个文件，进度按作品合并显示并自动刷新。
 - **离线播放**：已下载作品可以完全离线播放、查看图片和 PDF，并显示本地封面。
@@ -32,7 +33,7 @@
 ## 安装
 
 1. 打开 Salt Player：**创意工坊 → 模组管理 → 导入模组**。
-2. 选择 `build/libs/plugin-io.github.saltasmr.asmrone-0.2.7.spmod`。
+2. 选择 `build/libs/plugin-io.github.saltasmr.asmrone-0.2.8.spmod`。
 3. 在模组操作菜单中启用插件，并授予 **`class-transform`** 权限。
 4. 重启 Salt Player。
 5. 从侧边栏的 ASMR.ONE 图标进入页面，或在插件配置页点击「打开 ASMR.ONE」。
@@ -92,12 +93,12 @@
 
 ```powershell
 ./build.ps1
-# 产物：build/libs/plugin-io.github.saltasmr.asmrone-0.2.7.spmod
+# 产物：build/libs/plugin-io.github.saltasmr.asmrone-0.2.8.spmod
 ./verify.ps1            # 含联网检查；离线可用 -SkipLive
 ```
 
-- 0.2.7 构建：60 Java + 3 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.7.spmod`（971,942 字节 / 949.2 KB），exit 0。
-- 0.2.7 验证：PASS 1502 / FAIL 0（HostAbiProbe 157、AsmrOfflineContractTest 452、DetailCacheContractTest 47、PluginHarnessTest 63 checks 等全部通过）。
+- 0.2.8 构建：60 Java + 5 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.8.spmod`（999,482 字节 / 976.1 KB），exit 0。
+- 0.2.8 验证：PASS 1642 / FAIL 0（HostAbiProbe 157、AsmrOfflineContractTest 540、DetailCacheContractTest 47、PluginHarnessTest 63 checks 等全部通过）。
 
 ## 开源与许可
 

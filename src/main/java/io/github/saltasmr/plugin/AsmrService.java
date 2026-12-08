@@ -1482,6 +1482,150 @@ public final class AsmrService implements AutoCloseable {
     }
 
     /**
+     * v22：收藏列表 + 排序/仅字幕（task-44 扩展；旧网络后端不支持时回退旧签名）。
+     *
+     * @param order        create_date / release / dl_count / rate_average_2dp / updated_at
+     * @param sort         asc / desc
+     * @param subtitleOnly 仅显示有字幕的作品（服务端忽略时由 UI 客户端兜底过滤）
+     */
+    public AsmrPage<AsmrWork> reviewWorksFiltered(int page, String order, String sort,
+                                                 boolean subtitleOnly) throws IOException {
+        requirePage(page);
+        api();
+        AsmrApi client = rawClient();
+        if (client == null) {
+            return reviewWorks(page);
+        }
+        try {
+            return client.review(page, settings.pageSize(), order, sort, subtitleOnly);
+        } catch (IOException failure) {
+            throw failure;
+        } catch (RuntimeException error) {
+            throw AsmrErrors.asIOException("加载收藏", error);
+        }
+    }
+
+    /** v22：收藏接口是否支持排序/仅字幕扩展。 */
+    public boolean supportsReviewFilter() {
+        return findApiMethod("review", int.class, int.class,
+                String.class, String.class, boolean.class) != null;
+    }
+
+    /**
+     * v22：歌单内作品 + 排序/仅字幕（task-44 扩展；旧网络后端不支持时回退旧签名）。
+     */
+    public AsmrPage<AsmrWork> playlistWorksFiltered(String playlistId, int page,
+                                                    String order, String sort,
+                                                    boolean subtitleOnly) throws IOException {
+        requirePage(page);
+        api();
+        AsmrApi client = rawClient();
+        if (client == null) {
+            return playlistWorks(playlistId, page);
+        }
+        try {
+            return client.playlistWorks(playlistId, page, settings.pageSize(),
+                    order, sort, subtitleOnly);
+        } catch (IOException failure) {
+            throw failure;
+        } catch (RuntimeException error) {
+            throw AsmrErrors.asIOException("加载歌单作品", error);
+        }
+    }
+
+    /** v22：歌单作品接口是否支持排序/仅字幕扩展。 */
+    public boolean supportsPlaylistWorksFilter() {
+        return findApiMethod("playlistWorks", String.class, int.class, int.class,
+                String.class, String.class, boolean.class) != null;
+    }
+
+    /** v23：任意 order 请求的页大小上限（服务端上限 100）。 */
+    public static final int ORDERED_PAGE_SIZE = 100;
+
+    /**
+     * v23：任意 order/sort 的列表/搜索请求。
+     *
+     * <p>服务端支持 {@code price} / {@code nsfw} 等排序，但它们不在 {@code SearchFilter}
+     * 的 order 白名单内；这里用 AsmrApi 私有 executeJson/parseWorksResponse 发任意 order 请求，
+     * 失败时回退旧筛选接口（未知 order 会被归一为 create_date）。</p>
+     */
+    public AsmrPage<AsmrWork> orderedPage(String keyword, int page, String order, String sort,
+                                          boolean subtitleOnly) throws IOException {
+        requirePage(page);
+        String trimmed = keyword == null ? "" : keyword.trim();
+        int size = Math.max(1, Math.min(ORDERED_PAGE_SIZE, settings.pageSize()));
+        String safeOrder = (order == null || order.isBlank()) ? "create_date" : order.trim();
+        String safeSort = "asc".equalsIgnoreCase(sort) ? "asc" : "desc";
+        String subtitleFlag = subtitleOnly ? "1" : "0";
+        api();
+        AsmrApi client = rawClient();
+        if (client != null) {
+            StringBuilder path = new StringBuilder(96);
+            if (trimmed.isEmpty()) {
+                path.append("/works?page=").append(page)
+                        .append("&pageSize=").append(size)
+                        .append("&subtitle=").append(subtitleFlag)
+                        .append("&order=").append(percentEncodeQuery(safeOrder))
+                        .append("&sort=").append(percentEncodeQuery(safeSort));
+            } else {
+                path.append("/search/").append(percentEncodeQuery(trimmed))
+                        .append("?page=").append(page)
+                        .append("&pageSize=").append(size)
+                        .append("&order=").append(percentEncodeQuery(safeOrder))
+                        .append("&sort=").append(percentEncodeQuery(safeSort))
+                        .append("&subtitle=").append(subtitleFlag)
+                        .append("&includeTranslationWorks=true");
+            }
+            AsmrPage<AsmrWork> ordered = requestOrderedPage(
+                    client, path.toString(), page, size, "作品列表");
+            if (ordered != null) {
+                return ordered;
+            }
+        }
+        if (trimmed.isEmpty()) {
+            return browseFiltered(page, safeOrder, safeSort, subtitleOnly, false);
+        }
+        return searchFiltered(trimmed, safeOrder, safeSort, subtitleOnly, page);
+    }
+
+    /**
+     * 用 AsmrApi 私有 executeJson / parseWorksResponse 发任意 order 请求（同 jar 内反射）。
+     *
+     * @return 解析后的页；反射不可用/请求失败返回 null（由调用方回退）
+     */
+    private AsmrPage<AsmrWork> requestOrderedPage(AsmrApi client, String path, int page,
+                                                  int size, String label) {
+        try {
+            Method executeJson = AsmrApi.class.getDeclaredMethod("executeJson", String.class);
+            executeJson.setAccessible(true);
+            Method parseWorks = AsmrApi.class.getDeclaredMethod("parseWorksResponse",
+                    byte[].class, int.class, int.class, String.class);
+            parseWorks.setAccessible(true);
+            byte[] raw = (byte[]) executeJson.invoke(client, path);
+            @SuppressWarnings("unchecked")
+            AsmrPage<AsmrWork> parsed = (AsmrPage<AsmrWork>) parseWorks.invoke(
+                    client, raw, page, size, label);
+            return parsed;
+        } catch (InvocationTargetException error) {
+            NativeUiLog.warn("ordered request failed, fallback", error.getCause());
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            NativeUiLog.warn("ordered request unavailable, fallback", error);
+        }
+        return null;
+    }
+
+    /** URL 查询/路径片段编码（保持与 AsmrApi 的 percentEncode 一致的 UTF-8 行为）。 */
+    private static String percentEncodeQuery(String text) {
+        try {
+            return java.net.URLEncoder.encode(text,
+                            java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("+", "%20");
+        } catch (RuntimeException error) {
+            return "";
+        }
+    }
+
+    /**
      * 带筛选搜索；扩展未就绪时回退旧搜索（忽略筛选，保证仍可用）。
      *
      * @param order        create_date / release / dl_count / rate_average_2dp
@@ -1601,6 +1745,29 @@ public final class AsmrService implements AutoCloseable {
     public boolean supportsMarks() {
         return findApiMethod("updateMarkStatus", long.class, String.class) != null
                 && findApiMethod("markStatus", long.class) != null;
+    }
+
+    /** v25（0.2.8）：取消收藏（DELETE /review/{workId}）是否就绪。 */
+    public boolean supportsFavoriteRemoval() {
+        return findApiMethod("deleteReview", long.class) != null;
+    }
+
+    /** v25（0.2.8）：作品音频总时长（秒，未知 0）。asmr 模型新增 duration 时自动生效。 */
+    public long workDuration(AsmrWork work) {
+        if (work == null) {
+            return 0L;
+        }
+        try {
+            Method method = work.getClass().getMethod("duration");
+            Object value = method.invoke(work);
+            if (value instanceof Number number) {
+                long seconds = number.longValue();
+                return seconds < 0L ? 0L : seconds;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // duration 字段尚未出现在 asmr 模型中：按未知处理。
+        }
+        return 0L;
     }
 
     public boolean supportsPlaylistMembership() {
@@ -1730,8 +1897,7 @@ public final class AsmrService implements AutoCloseable {
     }
 
     /** 设置作品标记进度；非法值抛 IllegalArgumentException（与 task-11 一致）。 */
-    public void updateMarkStatus(long workId, String progress) throws IOException {
-        if (workId <= 0L) {
+    public void updateMarkStatus(long workId, String progress) throws IOException {        if (workId <= 0L) {
             throw new IOException("作品 ID 无效。");
         }
         String value = progress == null ? "" : progress.trim();
@@ -1749,6 +1915,25 @@ public final class AsmrService implements AutoCloseable {
             throw AsmrErrors.asIOException("更新收藏标记", error.getCause());
         } catch (ReflectiveOperationException | RuntimeException error) {
             throw AsmrErrors.asIOException("更新收藏标记", error);
+        }
+    }
+
+    /** v25（0.2.8）：取消收藏（DELETE /review/{workId}，即标记中的「我标记的」）。 */
+    public void deleteReview(long workId) throws IOException {
+        if (workId <= 0L) {
+            throw new IOException("作品 ID 无效。");
+        }
+        Method method = findApiMethod("deleteReview", long.class);
+        if (method == null) {
+            throw new IOException("取消收藏功能准备中：等待 ASMR.ONE 数据接口更新后再试。");
+        }
+        AsmrApi client = requireRawClient();
+        try {
+            method.invoke(client, workId);
+        } catch (InvocationTargetException error) {
+            throw AsmrErrors.asIOException("取消收藏", error.getCause());
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            throw AsmrErrors.asIOException("取消收藏", error);
         }
     }
 

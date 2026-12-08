@@ -69,6 +69,7 @@ public final class AsmrApiLiveProbe {
             probeDownloadReal(detail);
             probeRjAndBrowse(systemProxy);
             probeCreatePlaylistAuth(systemProxy);
+            probeDeleteReviewAuth(systemProxy);
         } catch (Throwable thrown) {
             AsmrTestSupport.fail("live probe 意外中断", thrown.getClass().getSimpleName() + ": " + thrown.getMessage());
         } finally {
@@ -561,6 +562,42 @@ public final class AsmrApiLiveProbe {
         AsmrTestSupport.info("id=" + work.id() + ", sourceId=" + work.sourceId()
                 + ", sourceType=" + work.sourceType() + ", circleId=" + work.circleId()
                 + ", vas=" + work.voiceActors());
+        // v23：真实作品价格/年龄分级（记录并校验；缺失时解析会回退 -1 / ""）
+        AsmrTestSupport.check(work.price() >= 0, "真实作品 price >= 0（实际 " + work.price() + "）");
+        AsmrTestSupport.check(!work.ageCategory().isEmpty(),
+                "真实作品 ageCategory 非空（实际 " + work.ageCategory() + "）");
+        AsmrTestSupport.info("price=" + work.price() + ", ageCategory=" + work.ageCategory());
+        // v26：真实作品时长（秒）
+        AsmrTestSupport.check(work.duration() > 0, "真实作品 duration > 0（实际 " + work.duration() + " 秒）");
+        AsmrTestSupport.info("duration=" + work.duration() + "s");
+    }
+
+    private static void probeDeleteReviewAuth(boolean systemProxy) {
+        AsmrTestSupport.section("17) 取消收藏 DELETE /review?work_id=<id>（仅鉴权验证，不实际删除）");
+        AsmrApi anonymous = new AsmrApi(AsmrApi.DEFAULT_BASE_URL, null, systemProxy, TIMEOUT_MS);
+        try {
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> anonymous.deleteReview(1683351), "匿名 deleteReview 抛 AsmrException");
+            if (thrown instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(401, exception.statusCode(),
+                        "匿名 DELETE /review?work_id=<id> 401（路由存在，需要登录）");
+                AsmrTestSupport.checkContains(String.valueOf(exception.getMessage()), "需要登录",
+                        "匿名 deleteReview 中文提示");
+            }
+        } finally {
+            anonymous.close();
+        }
+        AsmrApi wrongToken = new AsmrApi(AsmrApi.DEFAULT_BASE_URL, "invalid-token", systemProxy, TIMEOUT_MS);
+        try {
+            Throwable thrown = AsmrTestSupport.checkThrows(AsmrException.class,
+                    () -> wrongToken.deleteReview(1683351), "错误 token deleteReview 抛 AsmrException");
+            if (thrown instanceof AsmrException exception) {
+                AsmrTestSupport.checkEquals(401, exception.statusCode(), "错误 token deleteReview 401");
+            }
+        } finally {
+            wrongToken.close();
+        }
+        AsmrTestSupport.info("未使用真实账号删除收藏数据（仅匿名/错误 token 401 验证）");
     }
 
     private static void probeRjAndBrowse(boolean systemProxy) {
@@ -642,6 +679,9 @@ public final class AsmrApiLiveProbe {
         AsmrTestSupport.check(work.coverUrl().startsWith("https://"), "作品 coverUrl 为 https");
         AsmrTestSupport.check(work.thumbnailUrl().startsWith("https://"), "作品 thumbnailUrl 为 https");
         AsmrTestSupport.check(work.rateAverage() >= 0d, "作品 rateAverage >= 0");
+        AsmrTestSupport.check(work.price() >= -1, "作品 price >= -1（缺失回退）");
+        AsmrTestSupport.check(work.ageCategory() != null, "作品 ageCategory 非 null（缺失回退空串）");
+        AsmrTestSupport.check(work.duration() >= -1, "作品 duration >= -1（缺失回退）");
     }
 
     private static String hostOf(String url) {

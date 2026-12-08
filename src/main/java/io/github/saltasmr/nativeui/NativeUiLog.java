@@ -44,7 +44,7 @@ import io.github.saltasmr.plugin.AsmrErrors;
 public final class NativeUiLog {
 
     /** 当前插件版本（与 build.ps1 保持一致，方便真机确认跑的是哪一版）。 */
-    public static final String VERSION = "0.2.7";
+    public static final String VERSION = "0.2.8";
 
     /** 本插件自己创建的线程名前缀（审计「退出后进程存活」时按它过滤）。 */
     private static final String[] OWNED_THREAD_PREFIXES = {

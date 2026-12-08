@@ -49,7 +49,8 @@ public final class AsmrLocalStore {
     /** 已下载作品。 */
     public record LocalWork(long workId, String title, String circleName, List<String> tags,
                             String coverPath, long downloadedAt, Path dir, List<LocalFile> files,
-                            String sourceId, String sourceType) {
+                            String sourceId, String sourceType, boolean nsfw, String ageCategory,
+                            long dlCount, long price, long duration) {
         public LocalWork {
             title = title == null ? "" : title;
             circleName = circleName == null ? "" : circleName;
@@ -58,12 +59,42 @@ public final class AsmrLocalStore {
             files = files == null ? List.of() : List.copyOf(files);
             sourceId = sourceId == null ? "" : sourceId;
             sourceType = sourceType == null ? "" : sourceType;
+            ageCategory = ageCategory == null ? "" : ageCategory.trim();
+            dlCount = Math.max(0L, dlCount);
+            price = price < 0L ? -1L : price;
+            duration = duration < 0L ? -1L : duration;
         }
 
-        /** v18：兼容旧调用（无 sourceId/sourceType，读旧 work.json 时回退空串）。 */
+        /** v23：兼容无 duration 的旧调用（duration 未知 = -1）。 */
+        public LocalWork(long workId, String title, String circleName, List<String> tags,
+                         String coverPath, long downloadedAt, Path dir, List<LocalFile> files,
+                         String sourceId, String sourceType, boolean nsfw, String ageCategory,
+                         long dlCount, long price) {
+            this(workId, title, circleName, tags, coverPath, downloadedAt, dir, files,
+                    sourceId, sourceType, nsfw, ageCategory, dlCount, price, -1L);
+        }
+
+        /** v18：兼容旧调用（无 sourceId/sourceType/年龄分级/销量/价格）。 */
         public LocalWork(long workId, String title, String circleName, List<String> tags,
                          String coverPath, long downloadedAt, Path dir, List<LocalFile> files) {
-            this(workId, title, circleName, tags, coverPath, downloadedAt, dir, files, "", "");
+            this(workId, title, circleName, tags, coverPath, downloadedAt, dir, files,
+                    "", "", false, "", 0L, -1L);
+        }
+
+        /** v22：兼容 v22 下载元数据（无年龄分级/销量/价格）。 */
+        public LocalWork(long workId, String title, String circleName, List<String> tags,
+                         String coverPath, long downloadedAt, Path dir, List<LocalFile> files,
+                         String sourceId, String sourceType) {
+            this(workId, title, circleName, tags, coverPath, downloadedAt, dir, files,
+                    sourceId, sourceType, false, "", 0L, -1L);
+        }
+
+        /** v23：兼容 v23 早期下载元数据（无销量/价格）。 */
+        public LocalWork(long workId, String title, String circleName, List<String> tags,
+                         String coverPath, long downloadedAt, Path dir, List<LocalFile> files,
+                         String sourceId, String sourceType, boolean nsfw, String ageCategory) {
+            this(workId, title, circleName, tags, coverPath, downloadedAt, dir, files,
+                    sourceId, sourceType, nsfw, ageCategory, 0L, -1L);
         }
 
         /** v18：DLsite 作品编号（RJ/VJ/BJ 等），缺失为空串。 */
@@ -193,7 +224,12 @@ public final class AsmrLocalStore {
                     cover.isBlank() ? "" : dir.resolve(cover).toAbsolutePath().toString(),
                     downloadedAt, dir.toAbsolutePath(), files,
                     AsmrJson.string(object.get("sourceId")),
-                    AsmrJson.string(object.get("sourceType")));
+                    AsmrJson.string(object.get("sourceType")),
+                    AsmrJson.booleanValue(object.get("nsfw"), false),
+                    AsmrJson.string(object.get("ageCategory")),
+                    AsmrJson.longValue(object.get("dlCount"), 0L),
+                    AsmrJson.longValue(object.get("price"), -1L),
+                    AsmrJson.longValue(object.get("duration"), -1L));
         } catch (Throwable failure) {
             return null;
         }
@@ -263,9 +299,25 @@ public final class AsmrLocalStore {
         Files.deleteIfExists(path);
     }
 
+    /** v25（0.2.8）：读取 AsmrWork.duration（秒）；模型未提供时返回 -1（兼容旧 asmr 包）。 */
+    private static long durationSeconds(AsmrWork work) {
+        if (work == null) {
+            return -1L;
+        }
+        try {
+            java.lang.reflect.Method method = work.getClass().getMethod("duration");
+            Object value = method.invoke(work);
+            if (value instanceof Number number) {
+                return number.longValue();
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // 旧模型没有 duration：保持未知。
+        }
+        return -1L;
+    }
+
     private static String writeJson(AsmrWork work, Path dir, String coverName,
-                                    List<LocalFile> files) {
-        StringBuilder json = new StringBuilder(512);
+                                    List<LocalFile> files) {        StringBuilder json = new StringBuilder(512);
         json.append("{\n");
         json.append("  \"schema\": ").append(SCHEMA).append(",\n");
         json.append("  \"workId\": ").append(work.id()).append(",\n");
@@ -274,6 +326,13 @@ public final class AsmrLocalStore {
         // v18：DLsite 编号/来源类型，供本地详情显示 RJ 与 DLsite 链接。
         json.append("  \"sourceId\": ").append(quote(work.sourceId())).append(",\n");
         json.append("  \"sourceType\": ").append(quote(work.sourceType())).append(",\n");
+        // v23：年龄分级 / 销量 / 价格，供本地详情显示徽标与基础信息。
+        json.append("  \"nsfw\": ").append(work.nsfw()).append(",\n");
+        json.append("  \"ageCategory\": ").append(quote(work.ageCategory())).append(",\n");
+        json.append("  \"dlCount\": ").append(work.dlCount()).append(",\n");
+        json.append("  \"price\": ").append(work.price()).append(",\n");
+        // v25（0.2.8）：音频总时长（秒，未知 -1）；asmr 模型未提供 duration 时保持 -1。
+        json.append("  \"duration\": ").append(durationSeconds(work)).append(",\n");
         json.append("  \"tags\": [");
         for (int index = 0; index < work.tags().size(); index++) {
             if (index > 0) {
@@ -395,6 +454,12 @@ public final class AsmrLocalStore {
         json.append("  \"circleName\": ").append(quote(work.circleName())).append(",\n");
         json.append("  \"sourceId\": ").append(quote(work.sourceId())).append(",\n");
         json.append("  \"sourceType\": ").append(quote(work.sourceType())).append(",\n");
+        // v23：保留年龄分级/销量/价格（removeFile 重写时不丢信息）。
+        json.append("  \"nsfw\": ").append(work.nsfw()).append(",\n");
+        json.append("  \"ageCategory\": ").append(quote(work.ageCategory())).append(",\n");
+        json.append("  \"dlCount\": ").append(work.dlCount()).append(",\n");
+        json.append("  \"price\": ").append(work.price()).append(",\n");
+        json.append("  \"duration\": ").append(work.duration()).append(",\n");
         json.append("  \"tags\": [");
         for (int index = 0; index < work.tags().size(); index++) {
             if (index > 0) {
