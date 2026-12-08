@@ -153,3 +153,79 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1   # 离线可�
 2. 读 `README.md` + `docs/VERIFICATION.md` + 本文件；需要细节时看 `docs/ASMR_API.md`、`docs/AUTH_LYRICS.md`、`docs/HOST_ABI_REPORT.md`、`docs/NATIVE_UI.md`。
 3. 跑一次 `verify.ps1` 确认环境（JDK/宿主/代理正常，PASS 1642 左右）。
 4. 等用户新反馈；改动前先定位到具体文件/函数，改完 `build.ps1` + `verify.ps1`，交付 `.spmod` + SHA-256，用户确认后再 commit/tag/release。
+
+## 11. 给下一位 Agent 的启动提示词（可直接复制）
+
+> 在同一台电脑上开新的 Agent 会话时，把下面整段发给它；它会先读 `docs/HANDOVER.md` 再开始工作。
+
+```text
+你是 Salt ASMR One 插件的接手开发者（Salt Player for Windows / SPW 插件）。
+
+## 工作区（唯一真实来源）
+- 仓库根目录：D:\dsh-Salt-Asmr-One（git 仓库，直接在此构建；旧路径 D:\DSH\新建文件夹 已废弃）
+- 必读：docs/HANDOVER.md（交接总说明）、README.md、docs/VERIFICATION.md
+- 细节参考：docs/ASMR_API.md、docs/AUTH_LYRICS.md、docs/HOST_ABI_REPORT.md、docs/NATIVE_UI.md
+- 参考实现：references/Salt-Extend-Online-main（宿主适配/插件 API）、references/Yuro-main（ASMR.ONE API）
+- 构建环境：JDK 在 .tools\jdk\jdk-25.0.5.1+2；宿主 class 归档在
+  C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll
+- 网络：本机代理 127.0.0.1:7897；git 已配置仓库级 http/https 代理；live 验证需要代理开启。
+
+## 当前状态（不要重复劳动）
+- 版本 0.2.8 正式版已构建、验证、推送、GitHub Release 已发布。
+- git：main = bbaf623（含交接文档），tag v0.2.8 = 2f91a87（已发布版本）。
+- 产物：build/libs/plugin-io.github.saltasmr.asmrone-0.2.8.spmod（999,482 字节）。
+- 验证基线：verify.ps1 PASS 1642 / FAIL 0（含 live 探针，需代理）。
+
+## 版本规则（用户明确要求）
+- 正式版：0.2.6 → 0.2.7 → 0.2.8 → 0.2.9 → 0.3 …
+- 非正式版：0.2.9-v1、0.2.9-v2…（末位 9 后进位）
+- 用户没说“正式版”时必须带 -vN；用户说“设为正式版”才去掉后缀。
+- 用户要求“不改版本号重新构建”时，直接覆盖同一版本号重新构建。
+
+## 工作流程
+1. 先读 docs/HANDOVER.md，再 `git status` / `git log --oneline -3` 确认环境。
+2. 用户反馈 → 看现象和日志定位（%APPDATA%\Salt Player for Windows\workshop\data\io.github.saltasmr.asmrone\native-ui.log）
+3. 改源码（UTF-8 无 BOM；build.ps1 必须保留 UTF-8 BOM）。
+4. 构建：powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1（先删 build\classes、build\test-classes 更稳）
+5. 验证：powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1（无代理时加 -SkipLive）
+6. 交付：只给 .spmod + 大小 + SHA-256；不要打源码 zip。
+7. 用户确认后再 commit / tag / Release（Release 只上传 .spmod）。
+
+## 硬性约束
+- 只支持 Windows + SPW 1.20.0；入口在 Salt 原生界面，不要做独立窗口。
+- 权限只要 class-transform，不要加其它权限。
+- 文档面向用户：只写“能做什么”，不要“新增/修复/根因/避免/内部 vN”等开发措辞；首版对外 0.2.6。
+- Kotlin K2+Compose 有后端崩溃：避免 synchronized lambda 内调用、getOrPut、循环内 filter/sumOf/groupBy 内联链；用显式 for/while + HashMap。遇到 “Couldn't inline method call” 就改写该函数。
+- 用 PowerShell Get/Set-Content 往返编辑 .kt/.java 会破坏中文/引号/BOM；用编辑工具或 [IO.File]::ReadAllText/WriteAllText。
+- 新增 Tab 枚举值后检查所有 when(tab) 穷尽；宿主 ui.text 需要 4 参（含 currentComposer）。
+- 本地播放必须走封面 FLAC 方案（playLocalWork 传 coverJpeg），否则宿主读 mp3 标签会跳过歌词扩展。
+- ASMR.ONE 关键实测：服务端不支持 R18 过滤；order=nsfw 只是全年龄优先排序；取消收藏是
+  DELETE /review?work_id=<id>（不是路径段）；详情 GET /works/{id} 需登录，通常依赖列表缓存；
+  网络偶发 TLS 握手瞬断，已有重试/域名回退。
+
+## 待验证事项（优先确认）
+1. 取消收藏：真实账号“加入→已收藏→取消→收藏 Tab 消失”
+2. 歌词偶发不显示（详情缓存/跨目录匹配/网络）是否已解决
+3. 本地播放封面/歌词在真机的实际表现
+4. 旧下载数据缺 duration 等新字段的兼容
+
+## 沟通与交付模板
+中文回复。每条交付包含：版本号、文件路径、大小、SHA-256、更新摘要、安装/验证要点。
+定位问题先给证据（日志行/代码位置），需要用户复现时给明确步骤。
+每次改完必须构建 + 验证通过再交付。
+```
+
+## 12. 交接检查清单（交给新 Agent/新机器前逐项确认）
+
+- [ ] `D:\dsh-Salt-Asmr-One` 目录完整（`.git`、`.tools`、`src`、`docs`、`build.ps1`、`verify.ps1`）
+- [ ] `git log --oneline -3` 显示 0.2.8 与交接提交；`git status` 干净
+- [ ] `.tools\jdk\jdk-25.0.5.1+2\bin\javac.exe` 存在
+- [ ] Salt Player for Windows 已安装（1.20.0），`app\ffmpeg-x64.dll` 存在
+- [ ] 代理 127.0.0.1:7897 可用（live 验证/GitHub 需要）
+- [ ] `build.ps1` exit 0，产物在 `build\libs`
+- [ ] `verify.ps1 -SkipLive` PASS 1444 / FAIL 0；开代理后全量 PASS 1642 / FAIL 0
+- [ ] 已阅读 `docs/HANDOVER.md`，特别是第 7 节“关键实现与坑”
+- [ ] 明确版本规则、交付规则（只发 .spmod、不发源码 zip）
+- [ ] 交接时不复制 `config.json` / `access.token` / 任何账号凭据
+
+*（本文件是交接的唯一入口；其它文档如有冲突，以本文件 + 当前代码为准。）*
