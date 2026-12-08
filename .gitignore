@@ -5,3 +5,5 @@ build/
 *.iml
 *.log
 hs_err_pid*.log
+references/
+archive/
