@@ -1,5 +1,8 @@
 package io.github.saltasmr.test;
 
+import io.github.saltasmr.asmr.AsmrWork;
+import io.github.saltasmr.nativeui.AsmrFormatKt;
+import io.github.saltasmr.nativeui.AsmrStatusKt;
 import io.github.saltasmr.nativeui.NativeUi;
 import io.github.saltasmr.nativeui.NativeUiLog;
 import io.github.saltasmr.nativeui.PageContentBinding;
@@ -907,6 +910,210 @@ public final class NativeUiAbiProbe {
                         && preferenceJson.contains("ui.historyLimit")
                         && preferenceJson.contains("不记录"),
                 "preference_config contains ui.historyLimit/不记录");
+        // v22：分页文案 / 筛选折叠 / 返回原 Tab 依赖的收藏·歌单筛选扩展接口。
+        check("v22.service.review-filter", serviceClass != null
+                        && method(serviceClass, "reviewWorksFiltered",
+                        int.class, String.class, String.class, boolean.class) != null
+                        && method(serviceClass, "supportsReviewFilter") != null,
+                "reviewWorksFiltered/supportsReviewFilter");
+        check("v22.service.playlist-works-filter", serviceClass != null
+                        && method(serviceClass, "playlistWorksFiltered",
+                        String.class, int.class, String.class, String.class, boolean.class) != null
+                        && method(serviceClass, "supportsPlaylistWorksFilter") != null,
+                "playlistWorksFiltered/supportsPlaylistWorksFilter");
+        if (uiState != null) {
+            check("v22.state.filter", method(uiState, "reviewWorksFiltered",
+                            int.class, String.class, String.class, boolean.class) != null
+                            && method(uiState, "playlistWorksFiltered",
+                            String.class, int.class, String.class, String.class,
+                            boolean.class) != null
+                            && method(uiState, "reviewFilterAvailable") != null
+                            && method(uiState, "playlistWorksFilterAvailable") != null,
+                    "review/playlistWorks filtered facades");
+        }
+        Class<?> apiTypeV22 = loadClass(loader, "io.github.saltasmr.asmr.AsmrApi");
+        check("v22.api.client-filter", apiTypeV22 != null
+                        && method(apiTypeV22, "review",
+                        int.class, int.class, String.class, String.class, boolean.class) != null
+                        && method(apiTypeV22, "playlistWorks",
+                        String.class, int.class, int.class,
+                        String.class, String.class, boolean.class) != null,
+                "AsmrApi review/playlistWorks filtered overloads");
+        // v23：年龄映射 / 价格 / 排序方向 / 六项排序文案（纯函数）。
+        check("v23.age.adult",
+                "R18".equals(AsmrFormatKt.ageCategoryLabel("adult", false)),
+                "adult → R18");
+        check("v23.age.general",
+                "全年龄".equals(AsmrFormatKt.ageCategoryLabel("general", true)),
+                "general → 全年龄");
+        check("v23.age.all-ages",
+                "全年龄".equals(AsmrFormatKt.ageCategoryLabel("all_ages", true)),
+                "all_ages → 全年龄");
+        check("v23.age.r15",
+                "R15".equals(AsmrFormatKt.ageCategoryLabel("r15plus", true)),
+                "含 r15 → R15");
+        check("v23.age.other",
+                "custom".equals(AsmrFormatKt.ageCategoryLabel("custom", false)),
+                "其它非空原样显示");
+        check("v23.age.fallback.r18",
+                "R18".equals(AsmrFormatKt.ageCategoryLabel("", true)),
+                "空 + nsfw → R18");
+        check("v23.age.fallback.all",
+                "全年龄".equals(AsmrFormatKt.ageCategoryLabel("  ", false)),
+                "空 + 非 nsfw → 全年龄");
+        check("v23.price.unknown",
+                "未知".equals(AsmrFormatKt.priceLabel(-1L)), "price<0 → 未知");
+        check("v23.price.free",
+                "免费".equals(AsmrFormatKt.priceLabel(0L)), "price=0 → 免费");
+        check("v23.price.value",
+                "¥330".equals(AsmrFormatKt.priceLabel(330L)), "price>0 → ¥N");
+        check("v23.count.thousands",
+                "1,234,567".equals(AsmrFormatKt.countLabel(1234567L))
+                        && "0".equals(AsmrFormatKt.countLabel(0L)),
+                "销量千分位");
+        check("v23.direction.locked",
+                AsmrFormatKt.directionLocked("rate_average_2dp")
+                        && AsmrFormatKt.directionLocked("nsfw")
+                        && !AsmrFormatKt.directionLocked("price"),
+                "评价/年龄分级锁定方向");
+        check("v23.direction.forced",
+                !AsmrFormatKt.normalizeDirection("rate_average_2dp", true)
+                        && AsmrFormatKt.normalizeDirection("nsfw", false)
+                        && AsmrFormatKt.normalizeDirection("price", true),
+                "评价强制 desc、年龄分级强制 asc、其它保持");
+        check("v23.direction.labels",
+                "倒序 ↓".equals(AsmrFormatKt.directionLabel(false))
+                        && "顺序 ↑".equals(AsmrFormatKt.directionLabel(true)),
+                "方向文案");
+        java.util.List<?> v23Options = AsmrFormatKt.orderOptions();
+        String[] expectedKeys = {
+                "create_date", "release", "dl_count", "price", "rate_average_2dp", "nsfw",
+        };
+        String[] expectedLabels = {
+                "最新收录", "发售日期", "销量", "价格", "评价", "年龄分级",
+        };
+        boolean v23OptionsOk = v23Options.size() == expectedKeys.length;
+        if (v23OptionsOk) {
+            for (int optionIndex = 0; optionIndex < expectedKeys.length; optionIndex++) {
+                Object option = v23Options.get(optionIndex);
+                try {
+                    String key = String.valueOf(option.getClass().getMethod("getFirst")
+                            .invoke(option));
+                    String label = String.valueOf(option.getClass().getMethod("getSecond")
+                            .invoke(option));
+                    if (!expectedKeys[optionIndex].equals(key)
+                            || !expectedLabels[optionIndex].equals(label)) {
+                        v23OptionsOk = false;
+                        break;
+                    }
+                } catch (ReflectiveOperationException error) {
+                    v23OptionsOk = false;
+                    break;
+                }
+            }
+        }
+        check("v23.order.options", v23OptionsOk, "ORDER_OPTIONS 六项文本");
+        // v23b：状态序列 / toast 节流 / Tab 提示文案（纯函数）。
+        check("v23.status.seq",
+                AsmrStatusKt.statusWriteAllowed(3, 3)
+                        && !AsmrStatusKt.statusWriteAllowed(3, 4),
+                "seq 相同才允许写状态，旧任务丢弃");
+        check("v23.toast.throttle",
+                !AsmrStatusKt.toastAllowed("已复制", 1000L, "已复制", false, 1500L, 800L)
+                        && AsmrStatusKt.toastAllowed("已复制", 1000L, "已复制", false, 1800L, 800L)
+                        && AsmrStatusKt.toastAllowed("已复制", 1000L, "已下载", false, 1100L, 800L)
+                        && AsmrStatusKt.toastAllowed("已复制", 1000L, "已复制", true, 1100L, 800L)
+                        && !AsmrStatusKt.toastAllowed(null, 0L, "", false, 0L, 800L),
+                "相同消息 800ms 内不重复；错误提示不受限；空白不显示");
+        check("v23.status.tab",
+                "已返回收藏列表".equals(AsmrStatusKt.tabSwitchStatus("收藏", true))
+                        && "已切换到：歌单".equals(AsmrStatusKt.tabSwitchStatus("歌单", false)),
+                "Tab 切换/返回提示文案");
+        Class<?> localWorkType = loadClass(loader,
+                "io.github.saltasmr.plugin.AsmrLocalStore$LocalWork");
+        check("v23.local-work.age", localWorkType != null
+                        && method(localWorkType, "nsfw") != null
+                        && method(localWorkType, "ageCategory") != null
+                        && method(localWorkType, "dlCount") != null
+                        && method(localWorkType, "price") != null,
+                "LocalWork nsfw/ageCategory/dlCount/price（本地详情信息）");
+        if (serviceClass != null) {
+            check("v23.service.ordered", method(serviceClass, "orderedPage",
+                            String.class, int.class, String.class, String.class,
+                            boolean.class) != null,
+                    "AsmrService.orderedPage");
+        }
+        if (uiState != null) {
+            check("v23.state.ordered", method(uiState, "orderedPage",
+                            String.class, int.class, String.class, String.class,
+                            boolean.class) != null,
+                    "AsmrUiState.orderedPage");
+        }
+        if (serviceClass != null) {
+            check("v24.no-all-ages-service", method(serviceClass, "allAgesPage",
+                            String.class, int.class, int.class, boolean.class) == null,
+                    "AsmrService.allAgesPage 已删除");
+        }
+        if (uiState != null) {
+            check("v24.no-all-ages-state", method(uiState, "allAgesPage",
+                            String.class, int.class, int.class, boolean.class) == null,
+                    "AsmrUiState.allAgesPage 已删除");
+        }
+        check("v24.no-age-stats", loadClass(loader,
+                        "io.github.saltasmr.plugin.AsmrAgeStats") == null,
+                "AsmrAgeStats.java 已删除");
+        // v24：跳转页码 clamp / 输入框宽度 / 卡片年龄徽标（纯函数）。
+        check("v24.jump.clamp",
+                Integer.valueOf(3).equals(AsmrFormatKt.clampJumpPage("3", 5))
+                        && Integer.valueOf(5).equals(AsmrFormatKt.clampJumpPage("99", 5))
+                        && Integer.valueOf(1).equals(AsmrFormatKt.clampJumpPage("-2", 5))
+                        && AsmrFormatKt.clampJumpPage("abc", 5) == null,
+                "页码 clamp 到 1..totalPages，非法输入为 null");
+        check("v24.jump.width",
+                AsmrFormatKt.pageInputWidthDp(0) == 44
+                        && AsmrFormatKt.pageInputWidthDp(2) == 56
+                        && AsmrFormatKt.pageInputWidthDp(9) == 64,
+                "页码输入框 44–64dp 随内容变宽");
+        check("v24.card.age",
+                "R18".equals(AsmrFormatKt.ageCategoryLabel("adult", false))
+                        && "全年龄".equals(AsmrFormatKt.ageCategoryLabel("general", true))
+                        && "R15".equals(AsmrFormatKt.ageCategoryLabel("r15", true)),
+                "卡片年龄徽标按年龄分级显示（R18/全年龄/R15）");
+        // v25：详情标签点击 → 标签关联搜索（scope 标题/关键词）。
+        check("v25.tag.scope-title",
+                "标签：ASMR".equals(AsmrFormatKt.tagScopeTitle("  ASMR ")),
+                "标签 scope 标题（去首尾空白）");
+        check("v25.tag.keyword",
+                "ASMR".equals(AsmrFormatKt.tagSearchKeyword(" ASMR "))
+                        && "".equals(AsmrFormatKt.tagSearchKeyword("   "))
+                        && "".equals(AsmrFormatKt.tagSearchKeyword(null)),
+                "标签搜索关键词（空白/空标签返回空串）");
+        // v25：收藏置顶行文案/可用性（浮层内）。
+        check("v25.favorite.row",
+                "登录后可加入收藏".equals(
+                        AsmrFormatKt.favoriteRowLabel(false, true, null, false))
+                        && "收藏接口准备中".equals(
+                                AsmrFormatKt.favoriteRowLabel(true, false, null, false))
+                        && "正在更新收藏…".equals(
+                                AsmrFormatKt.favoriteRowLabel(true, true, null, true))
+                        && "已收藏".equals(
+                                AsmrFormatKt.favoriteRowLabel(true, true, "marked", false))
+                        && "加入收藏".equals(
+                                AsmrFormatKt.favoriteRowLabel(true, true, null, false))
+                        && AsmrFormatKt.favoriteRowEnabled(false, true, null, false, true)
+                        && !AsmrFormatKt.favoriteRowEnabled(true, false, null, false, true)
+                        && AsmrFormatKt.favoriteRowEnabled(true, true, "marked", false, true)
+                        && !AsmrFormatKt.favoriteRowEnabled(true, true, "marked", false, false)
+                        && AsmrFormatKt.favoriteRowEnabled(true, true, null, false, true),
+                "收藏行文案与可用性");
+        // v25（0.2.8）：音频总时长格式化（秒 → X.Xh；<=0 不显示）。
+        check("v25.duration.label",
+                "".equals(AsmrFormatKt.durationLabel(0L))
+                        && "".equals(AsmrFormatKt.durationLabel(-5L))
+                        && "0.8h".equals(AsmrFormatKt.durationLabel(2880L))
+                        && "15.5h".equals(AsmrFormatKt.durationLabel(55800L))
+                        && "2.0h".equals(AsmrFormatKt.durationLabel(7200L)),
+                "总时长格式化（0/负/0.8h/15.5h/整小时）");
         check("v6.plugin.clear-cache", method(loadClass(loader,
                         "io.github.saltasmr.plugin.AsmrPlugin"), "clearCache") != null,
                 "AsmrPlugin.clearCache()");

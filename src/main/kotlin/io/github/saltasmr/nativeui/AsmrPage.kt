@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -585,13 +586,21 @@ private fun historySourceBadge(entry: AsmrHistoryStore.Entry, localExists: Boole
     return if (localExists) "已下载" else "本地已删除"
 }
 
-/** 搜索排序（与 task-9 SearchFilter.order 白名单一致）。 */
-private val ORDER_OPTIONS = listOf(
-    "create_date" to "最新",
-    "release" to "发售",
-    "dl_count" to "下载",
-    "rate_average_2dp" to "评分",
-)
+/** 搜索排序（v24：六项，服务端支持 price / nsfw；nsfw=按年龄分级）。 */
+private val ORDER_OPTIONS = orderOptions()
+
+/**
+ * v23：每个 Tab 独立的筛选状态（浏览 / 收藏 / 歌单互不影响）。
+ *
+ * <p>默认值一致：最新收录、倒序、仅字幕关、筛选收起。
+ * 切换 Tab 时保留各自状态与页码；改筛选只影响本 Tab。</p>
+ */
+private class TabFilterState {
+    var order by mutableStateOf("create_date")
+    var ascending by mutableStateOf(false)
+    var subtitleOnly by mutableStateOf(false)
+    var filterOpen by mutableStateOf(false)
+}
 
 /**
  * ASMR.ONE 原生页面。
@@ -607,10 +616,10 @@ internal fun AsmrPage(ui: NativeUi) {
     val scope = rememberCoroutineScope()
 
     var tab by remember { mutableStateOf(PageTab.BROWSE) }
-    var showR18 by remember { mutableStateOf(true) }
-    var order by remember { mutableStateOf("create_date") }
-    var ascending by remember { mutableStateOf(false) }
-    var subtitleOnly by remember { mutableStateOf(false) }
+    // v23：浏览 / 收藏 / 歌单各自独立的筛选状态（切换 Tab 互不影响）。
+    val browseFilter = remember { TabFilterState() }
+    val favFilter = remember { TabFilterState() }
+    val playlistFilter = remember { TabFilterState() }
 
     var popular by remember { mutableStateOf(state.popularDefault()) }
     var query by remember { mutableStateOf("") }
@@ -622,11 +631,9 @@ internal fun AsmrPage(ui: NativeUi) {
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var reloadToken by remember { mutableStateOf(0) }
-    // v6：R18 客户端过滤会整页变空，需要“自动补页”。rawStarts[逻辑页-1] = 该逻辑页从哪个原始页开始。
-    var rawStarts by remember { mutableStateOf(listOf(1)) }
-    var nextRawStart by remember { mutableStateOf(1) }
     var hasNextPage by remember { mutableStateOf(true) }
-    var filterNote by remember { mutableStateOf("") }
+    // v22：进入详情时记录的来源 Tab（返回列表回到原 Tab，而不是浏览页）。
+    var detailOriginTab by remember { mutableStateOf(PageTab.BROWSE) }
 
     var favPage by remember { mutableStateOf(1) }
     var favWorks by remember { mutableStateOf<List<AsmrWork>>(emptyList()) }
@@ -656,6 +663,22 @@ internal fun AsmrPage(ui: NativeUi) {
     var detailError by remember { mutableStateOf<String?>(null) }
     var audioIndex by remember { mutableStateOf(0) }
     var status by remember { mutableStateOf("") }
+    // v23：状态序列号 + 即时反馈。异步任务启动时记录 seq，完成时 seq 未变才写结果，避免
+    // 旧任务完成覆盖用户之后的新状态（例如返回列表后又被「已打开线上详情」覆盖）。
+    var statusSeq by remember { mutableStateOf(0) }
+    val reportStatus: (String) -> Unit = { message ->
+        statusSeq += 1
+        status = message
+    }
+    val writeStatusIfCurrent: (Int, String) -> Unit = { startSeq, message ->
+        if (statusWriteAllowed(startSeq, statusSeq)) {
+            status = message
+        }
+    }
+    // v23：toast 统一走节流 helper（相同消息 800ms 内不重复；错误提示不受限制）。
+    val showToast: (String, Boolean) -> Unit = { message, error ->
+        toastThrottled(ui, message, error)
+    }
     var playing by remember { mutableStateOf(false) }
     var account by remember { mutableStateOf(state.accountName()) }
     var domainText by remember { mutableStateOf(state.domainState()) }
@@ -795,6 +818,9 @@ internal fun AsmrPage(ui: NativeUi) {
     var searchFocused by remember { mutableStateOf(false) }
     var scopeTitle by remember { mutableStateOf<String?>(null) }
     var scopeReturnDetail by remember { mutableStateOf<AsmrWorkDetail?>(null) }
+    // v25：标签关联搜索的来源（本地详情）与搜索关键词。
+    var scopeReturnLocal by remember { mutableStateOf<AsmrLocalStore.LocalWork?>(null) }
+    var scopeTag by remember { mutableStateOf("") }
     var scopeWorks by remember { mutableStateOf<List<AsmrWork>>(emptyList()) }
     var scopeLoading by remember { mutableStateOf(false) }
     var scopeError by remember { mutableStateOf<String?>(null) }
@@ -832,6 +858,7 @@ internal fun AsmrPage(ui: NativeUi) {
     LaunchedEffect(openWorkSignal) {
         val workId = pendingWorkId
         if (workId <= 0L) return@LaunchedEffect
+        val startSeq = statusSeq
         tab = PageTab.BROWSE
         localSelected = null
         scopeTitle = null
@@ -843,18 +870,21 @@ internal fun AsmrPage(ui: NativeUi) {
         try {
             detail = withContext(Dispatchers.IO) { state.detail(workId) }
             detailTopSignal += 1
-            status = "已打开当前播放作品：${detail?.work()?.title() ?: ("#" + workId)}"
+            writeStatusIfCurrent(
+                startSeq,
+                "已打开当前播放作品：" + (detail?.work()?.title() ?: ("#" + workId)),
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             detailError = state.describe(failure)
-            ui.toast("打开当前播放作品失败：" + state.describe(failure), true)
+            showToast("打开当前播放作品失败：" + state.describe(failure), true)
         } finally {
             detailLoading = false
         }
     }
-    // v8：社团/声优浏览结果加载（API 未就绪时走关键词回退，不会进入这里）。
-    LaunchedEffect(scopeTitle, scopePage, scopeReload) {
+    // v8：社团/声优浏览结果加载；v25：标签点击走关键词搜索（API 未就绪回退 service.search）。
+    LaunchedEffect(scopeTitle, scopePage, scopeReload, scopeTag) {
         val title = scopeTitle ?: return@LaunchedEffect
         val currentService = service
         if (currentService == null) {
@@ -865,10 +895,22 @@ internal fun AsmrPage(ui: NativeUi) {
         scopeError = null
         try {
             scopeWorks = withContext(Dispatchers.IO) {
-                if (scopeCircleId > 0L) {
-                    currentService.circleWorks(scopeCircleId, scopePage)
-                } else {
-                    currentService.vaWorks(scopeVaName, scopePage)
+                when {
+                    scopeCircleId > 0L ->
+                        currentService.circleWorks(scopeCircleId, scopePage)
+                    scopeTag.isNotBlank() -> {
+                        val primary = try {
+                            state.search(scopeTag, scopePage)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (primary != null) {
+                            primary.items()
+                        } else {
+                            currentService.search(scopeTag, scopePage).items()
+                        }
+                    }
+                    else -> currentService.vaWorks(scopeVaName, scopePage)
                 }
             }
             if (scopeWorks.isEmpty()) {
@@ -877,8 +919,28 @@ internal fun AsmrPage(ui: NativeUi) {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
-            scopeError = state.describe(failure)
-            scopeWorks = emptyList()
+            if (scopeTag.isNotBlank()) {
+                // v25：标签搜索失败 → 清理 scope，回到原详情（本地详情则回本地详情）。
+                val restoredDetail = scopeReturnDetail
+                val restoredLocal = scopeReturnLocal
+                scopeTag = ""
+                scopeTitle = null
+                scopeWorks = emptyList()
+                scopeError = null
+                scopeReturnDetail = null
+                scopeReturnLocal = null
+                if (restoredDetail != null) {
+                    detail = restoredDetail
+                } else if (restoredLocal != null) {
+                    localSelected = restoredLocal
+                }
+                val message = "标签搜索失败：" + state.describe(failure)
+                reportStatus(message)
+                showToast(message, true)
+            } else {
+                scopeError = state.describe(failure)
+                scopeWorks = emptyList()
+            }
         } finally {
             scopeLoading = false
         }
@@ -1039,10 +1101,15 @@ internal fun AsmrPage(ui: NativeUi) {
         try {
             val workId = state.currentPlaybackWorkId()
             if (workId <= 0L) {
-                ui.toast("还没有播放过 ASMR.ONE 作品", true)
+                showToast("还没有播放过 ASMR.ONE 作品", true)
             } else {
+                reportStatus("正在定位当前播放作品…")
+                val startSeq = statusSeq
                 scope.launch {
                     try {
+                        if (!statusWriteAllowed(startSeq, statusSeq)) {
+                            return@launch
+                        }
                         val base = AsmrDownloads.parseDirectory(state.downloadDir())
                         val local = if (base == null) {
                             null
@@ -1058,8 +1125,8 @@ internal fun AsmrPage(ui: NativeUi) {
                                 detail = null
                                 detailError = null
                                 detailTopSignal += 1
-                                status = "已在当前播放作品的本地详情"
-                                ui.toast("已在当前播放作品的本地详情", false)
+                                writeStatusIfCurrent(startSeq, "已在当前播放作品的本地详情")
+                                showToast("已在当前播放作品的本地详情", false)
                             }
                             detail?.work()?.id() == workId -> {
                                 detailLoading = true
@@ -1067,8 +1134,8 @@ internal fun AsmrPage(ui: NativeUi) {
                                     detail = withContext(Dispatchers.IO) { state.detail(workId) }
                                     detailError = null
                                     detailTopSignal += 1
-                                    status = "已刷新当前播放作品详情"
-                                    ui.toast("已在当前播放作品，已刷新并滚到顶部", false)
+                                    writeStatusIfCurrent(startSeq, "已刷新当前播放作品详情")
+                                    showToast("已在当前播放作品，已刷新并滚到顶部", false)
                                 } finally {
                                     detailLoading = false
                                 }
@@ -1084,12 +1151,12 @@ internal fun AsmrPage(ui: NativeUi) {
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
-                        ui.toast("打开当前播放作品失败：" + state.describe(failure), true)
+                        showToast("打开当前播放作品失败：" + state.describe(failure), true)
                     }
                 }
             }
         } catch (failure: Throwable) {
-            ui.toast("解析当前播放作品失败：" + state.describe(failure), true)
+            showToast("解析当前播放作品失败：" + state.describe(failure), true)
         }
     }
     /** v12：提交下载任务到多任务管理器（并发上限 3，超出排队；同作品进行中则跳过）。 */
@@ -1097,9 +1164,9 @@ internal fun AsmrPage(ui: NativeUi) {
         val currentService = state.service()
         val work = detail?.work()
         if (currentService == null) {
-            status = "ASMR.ONE 服务未就绪"
+            reportStatus("ASMR.ONE 服务未就绪")
         } else if (work == null) {
-            status = "作品详情尚未加载"
+            reportStatus("作品详情尚未加载")
         } else {
             val manager = currentService.downloadManager()
             val activeKeys = manager.activeKeys(work.id())
@@ -1108,9 +1175,12 @@ internal fun AsmrPage(ui: NativeUi) {
                 key !in downloadedKeys && key !in activeKeys
             }
             if (missing.isEmpty()) {
-                ui.toast("已全部下载", false)
-                status = "已全部下载"
+                showToast("已全部下载", false)
+                reportStatus("已全部下载")
             } else {
+                // v23：先即时提示「正在提交…」，再异步提交；完成时按 seq 判断是否写状态。
+                reportStatus("正在提交下载任务…")
+                val startSeq = statusSeq
                 scope.launch {
                     try {
                         val cover = if (work.coverUrl().isNotBlank()) {
@@ -1123,18 +1193,23 @@ internal fun AsmrPage(ui: NativeUi) {
                                 .submit(work.title(), work, missing, target, cover)
                         }
                         if (task == null) {
-                            ui.toast("该作品已在下载队列中，或没有可下载文件", true)
-                            status = "该作品已在下载队列中"
+                            showToast("该作品已在下载队列中，或没有可下载文件", true)
+                            writeStatusIfCurrent(startSeq, "该作品已在下载队列中")
                         } else {
-                            ui.toast("已提交下载任务：${missing.size} 个文件，进度见「已下载」页", false)
-                            status = "已提交下载任务（${missing.size} 个文件），进度见「已下载」页"
+                            showToast("已提交下载任务：${missing.size} 个文件，进度见「已下载」页", false)
+                            writeStatusIfCurrent(
+                                startSeq,
+                                "已提交下载任务（${missing.size} 个文件），进度见「已下载」页",
+                            )
                             downloadWake += 1
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
-                        status = "提交下载任务失败：" + state.describe(failure)
-                        ui.toast("提交下载任务失败：" + state.describe(failure), true)
+                        writeStatusIfCurrent(
+                            startSeq, "提交下载任务失败：" + state.describe(failure),
+                        )
+                        showToast("提交下载任务失败：" + state.describe(failure), true)
                     }
                 }
             }
@@ -1152,15 +1227,16 @@ internal fun AsmrPage(ui: NativeUi) {
                 if (configured != null) {
                     launchDownload(files, configured)
                 } else {
+                    reportStatus("请选择存储目录…")
+                    val startSeq = statusSeq
                     scope.launch {
-                        status = "请选择存储目录…"
                         try {
                             val chosen = withContext(Dispatchers.IO) {
                                 AsmrDownloads.chooseDirectory("")
                             }
                             if (chosen == null) {
-                                status = "已取消下载（未选择目录）"
-                                ui.toast("已取消下载：未选择目录", true)
+                                writeStatusIfCurrent(startSeq, "已取消下载（未选择目录）")
+                                showToast("已取消下载：未选择目录", true)
                             } else {
                                 state.saveDownloadDir(chosen.toAbsolutePath().toString())
                                 launchDownload(files, chosen)
@@ -1168,8 +1244,10 @@ internal fun AsmrPage(ui: NativeUi) {
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Throwable) {
-                            status = "选择存储目录失败：" + state.describe(failure)
-                            ui.toast("选择存储目录失败：" + state.describe(failure), true)
+                            writeStatusIfCurrent(
+                                startSeq, "选择存储目录失败：" + state.describe(failure),
+                            )
+                            showToast("选择存储目录失败：" + state.describe(failure), true)
                         }
                     }
                 }
@@ -1179,7 +1257,7 @@ internal fun AsmrPage(ui: NativeUi) {
     /** v8：复制文本到系统剪贴板并 toast（RJ/标题共用）。 */
     val copyText: (String, String) -> Unit = { text, label ->
         if (text.isBlank()) {
-            ui.toast("${label}为空，无法复制", true)
+            showToast("${label}为空，无法复制", true)
         } else {
             val ok = try {
                 java.awt.Toolkit.getDefaultToolkit().systemClipboard
@@ -1188,7 +1266,7 @@ internal fun AsmrPage(ui: NativeUi) {
             } catch (_: Throwable) {
                 false
             }
-            ui.toast(if (ok) "已复制 $text" else "复制失败：剪贴板不可用", !ok)
+            showToast(if (ok) "已复制 $text" else "复制失败：剪贴板不可用", !ok)
         }
     }
 
@@ -1196,7 +1274,7 @@ internal fun AsmrPage(ui: NativeUi) {
     val previewCover: (AsmrWork) -> Unit = { work ->
         val url = work.coverUrl().ifBlank { work.thumbnailUrl() }
         if (url.isBlank()) {
-            status = "封面地址为空"
+            reportStatus("封面地址为空")
         } else {
             previewTitle = work.title()
             previewBytes = null
@@ -1207,7 +1285,7 @@ internal fun AsmrPage(ui: NativeUi) {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "加载封面失败：" + state.describe(failure)
+                    reportStatus("加载封面失败：" + state.describe(failure))
                 } finally {
                     previewLoading = false
                 }
@@ -1222,32 +1300,35 @@ internal fun AsmrPage(ui: NativeUi) {
         val circleId = currentService?.workCircleId(work) ?: 0L
         when {
             currentService != null && circleId > 0L && currentService.supportsCircleWorks() -> {
-                tab = PageTab.BROWSE
+                // v22：scope 保留当前 Tab，返回作品后再「返回列表」能回到原 Tab。
                 scopeReturnDetail = detail
+                scopeReturnLocal = null
                 detail = null
                 localSelected = null
                                 scopeTitle = "社团：$circleName"
+                scopeTag = ""
                 scopeCircleId = circleId
                 scopeVaName = ""
                 scopePage = 1
                 scopeReload += 1
-                status = "正在加载社团作品：$circleName"
+                reportStatus("正在加载社团作品：$circleName")
             }
             circleName.isNotBlank() -> {
                 tab = PageTab.BROWSE
                 detail = null
                 localSelected = null
                                 scopeTitle = null
+                scopeReturnDetail = null
+                scopeReturnLocal = null
+                scopeTag = ""
                 query = circleName
                 appliedQuery = circleName
                 page = 1
-                rawStarts = listOf(1)
-                nextRawStart = 1
                 popular = false
                 reloadToken += 1
-                status = "社团接口未就绪，已按关键词搜索：$circleName"
+                reportStatus("社团接口未就绪，已按关键词搜索：$circleName")
             }
-            else -> ui.toast("该作品没有社团信息", true)
+            else -> showToast("该作品没有社团信息", true)
         }
     }
 
@@ -1256,32 +1337,55 @@ internal fun AsmrPage(ui: NativeUi) {
         val currentService = state.service()
         when {
             currentService != null && currentService.supportsVaWorks() -> {
-                tab = PageTab.BROWSE
+                // v22：scope 保留当前 Tab（同社团）。
                 scopeReturnDetail = detail
+                scopeReturnLocal = null
                 detail = null
                 localSelected = null
                                 scopeTitle = "声优：$vaName"
+                scopeTag = ""
                 scopeCircleId = 0L
                 scopeVaName = vaName
                 scopePage = 1
                 scopeReload += 1
-                status = "正在加载声优作品：$vaName"
+                reportStatus("正在加载声优作品：$vaName")
             }
             vaName.isNotBlank() -> {
                 tab = PageTab.BROWSE
                 detail = null
                 localSelected = null
                                 scopeTitle = null
+                scopeReturnDetail = null
+                scopeReturnLocal = null
+                scopeTag = ""
                 query = vaName
                 appliedQuery = vaName
                 page = 1
-                rawStarts = listOf(1)
-                nextRawStart = 1
                 popular = false
                 reloadToken += 1
-                status = "声优接口未就绪，已按关键词搜索：$vaName"
+                reportStatus("声优接口未就绪，已按关键词搜索：$vaName")
             }
-            else -> ui.toast("声优名称为空", true)
+            else -> showToast("声优名称为空", true)
+        }
+    }
+
+    /** v25：点标签 → 标签关键词关联搜索（保持当前 Tab；返回作品回原详情/本地详情）。 */
+    val openTag: (String) -> Unit = { rawTag ->
+        val tag = tagSearchKeyword(rawTag)
+        if (tag.isEmpty()) {
+            showToast("标签为空", true)
+        } else {
+            scopeReturnDetail = detail
+            scopeReturnLocal = if (detail == null) localSelected else null
+            detail = null
+            localSelected = null
+            scopeTitle = tagScopeTitle(tag)
+            scopeTag = tag
+            scopeCircleId = 0L
+            scopeVaName = ""
+            scopePage = 1
+            scopeReload += 1
+            reportStatus("正在加载标签作品：$tag")
         }
     }
 
@@ -1322,8 +1426,8 @@ internal fun AsmrPage(ui: NativeUi) {
                     createPlaylistName = ""
                     playlistReload += 1
                     val message = if (added) "已创建歌单并加入作品：$name" else "已创建歌单：$name"
-                    ui.toast(message, false)
-                    status = message
+                    showToast(message, false)
+                    reportStatus(message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
@@ -1348,7 +1452,7 @@ internal fun AsmrPage(ui: NativeUi) {
         }
         val url = if (file.url().isNotBlank()) file.url() else file.effectiveDownloadUrl()
         if (url.isBlank()) {
-            status = "图片没有可访问地址"
+            reportStatus("图片没有可访问地址")
             previewBytes = null
             previewLoading = false
             return
@@ -1362,7 +1466,7 @@ internal fun AsmrPage(ui: NativeUi) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "加载图片失败：" + state.describe(failure)
+                reportStatus("加载图片失败：" + state.describe(failure))
             } finally {
                 previewLoading = false
             }
@@ -1382,7 +1486,7 @@ internal fun AsmrPage(ui: NativeUi) {
             url.isBlank() -> status = "文件没有可下载地址"
             !currentService.supportsDownload() -> status = "下载功能准备中：等待 ASMR.ONE 数据接口更新后再试。"
             else -> scope.launch {
-                status = "正在准备打开 ${file.title()}…"
+                reportStatus("正在准备打开 ${file.title()}…")
                 try {
                     val opened = withContext(Dispatchers.IO) {
                         val tempBase = AsmrDownloads.parseDirectory(state.cacheDirectory())
@@ -1398,7 +1502,7 @@ internal fun AsmrPage(ui: NativeUi) {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "打开文件失败：" + state.describe(failure)
+                    reportStatus("打开文件失败：" + state.describe(failure))
                 }
             }
         }
@@ -1428,7 +1532,7 @@ internal fun AsmrPage(ui: NativeUi) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "读取本地图片失败：" + state.describe(failure)
+                reportStatus("读取本地图片失败：" + state.describe(failure))
             } finally {
                 previewLoading = false
             }
@@ -1449,7 +1553,7 @@ internal fun AsmrPage(ui: NativeUi) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "读取本地封面失败：" + state.describe(failure)
+                reportStatus("读取本地封面失败：" + state.describe(failure))
             } finally {
                 previewLoading = false
             }
@@ -1476,7 +1580,7 @@ internal fun AsmrPage(ui: NativeUi) {
     /** v18：在资源管理器定位本地文件/目录。 */
     val revealLocalPath: (String) -> Unit = { path ->
         if (path.isBlank()) {
-            ui.toast("没有可定位的本地路径", true)
+            showToast("没有可定位的本地路径", true)
         } else {
             scope.launch {
                 val ok = withContext(Dispatchers.IO) {
@@ -1487,17 +1591,24 @@ internal fun AsmrPage(ui: NativeUi) {
                     }
                 }
                 status = if (ok) "已在资源管理器定位：$path" else "无法打开资源管理器"
-                if (!ok) ui.toast("无法打开资源管理器", true)
+                if (!ok) showToast("无法打开资源管理器", true)
             }
         }
     }
 
     /** v18：本地作品 → 拉取在线详情并进入线上详情（失败 toast）。 */
     val openLocalWorkOnline: (AsmrLocalStore.LocalWork) -> Unit = { work ->
+        // v23：点击瞬间先给即时反馈，再异步加载。
+        reportStatus("正在加载作品详情：${work.title()}…")
+        val startSeq = statusSeq
         scope.launch {
             try {
                 val loaded = withContext(Dispatchers.IO) { state.detail(work.workId()) }
+                if (!statusWriteAllowed(startSeq, statusSeq)) {
+                    return@launch
+                }
                 tab = PageTab.BROWSE
+                detailOriginTab = PageTab.BROWSE
                 localSelected = null
                 selected = loaded.work()
                 detail = loaded
@@ -1505,13 +1616,16 @@ internal fun AsmrPage(ui: NativeUi) {
                 detailLoading = false
                 audioIndex = 0
                 detailTopSignal += 1
-                status = "已打开线上详情：${loaded.work().title()}"
+                writeStatusIfCurrent(startSeq, "已打开线上详情：${loaded.work().title()}")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
+                if (!statusWriteAllowed(startSeq, statusSeq)) {
+                    return@launch
+                }
                 val message = "查看线上详情失败：" + state.describe(failure)
-                status = message
-                ui.toast(message, true)
+                writeStatusIfCurrent(startSeq, message)
+                showToast(message, true)
             }
         }
     }
@@ -1524,14 +1638,15 @@ internal fun AsmrPage(ui: NativeUi) {
      * 存到存储目录 → 用对应稳定 key 立即注册；最后 toast「已上传 N 个字幕，失败 M 个」。
      */
     val uploadSubtitle: (SubtitleTarget) -> Unit = { target ->
+        reportStatus("请选择字幕文件（可多选：.vtt / .lrc / .txt）…")
+        val startSeq = statusSeq
         scope.launch {
             try {
-                status = "请选择字幕文件（可多选：.vtt / .lrc / .txt）…"
                 val chosen = withContext(Dispatchers.IO) {
                     AsmrDownloads.chooseSubtitleFiles(state.downloadDir())
                 }
                 if (chosen.isEmpty()) {
-                    status = "已取消上传字幕"
+                    writeStatusIfCurrent(startSeq, "已取消上传字幕")
                 } else {
                     val outcome = withContext(Dispatchers.IO) {
                         val base = AsmrDownloads.parseDirectory(state.downloadDir())
@@ -1590,15 +1705,15 @@ internal fun AsmrPage(ui: NativeUi) {
                     val uploaded = outcome.first
                     val failed = outcome.second
                     val message = "已上传 $uploaded 个字幕，失败 $failed 个"
-                    status = message
-                    ui.toast(message, failed > 0)
+                    writeStatusIfCurrent(startSeq, message)
+                    showToast(message, failed > 0)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
                 val message = "上传字幕失败：" + state.describe(failure)
-                status = message
-                ui.toast(message, true)
+                writeStatusIfCurrent(startSeq, message)
+                showToast(message, true)
             }
         }
     }
@@ -1607,7 +1722,7 @@ internal fun AsmrPage(ui: NativeUi) {
     val openSubtitleWork: (AsmrSubtitleStore.LocalSubtitle) -> Unit = { entry ->
         val workId = entry.workId()
         if (workId <= 0L) {
-            ui.toast("这条字幕没有关联作品", true)
+            showToast("这条字幕没有关联作品", true)
         } else {
             val local = findLocalWorkById(localWorks, workId)
             if (local != null) {
@@ -1617,12 +1732,18 @@ internal fun AsmrPage(ui: NativeUi) {
                 selected = null
                 detail = null
                 detailError = null
-                status = "已打开本地作品：${local.title()}"
+                reportStatus("已打开本地作品：${local.title()}")
             } else {
+                reportStatus("正在加载作品详情…")
+                val startSeq = statusSeq
                 scope.launch {
                     try {
                         val loaded = withContext(Dispatchers.IO) { state.detail(workId) }
+                        if (!statusWriteAllowed(startSeq, statusSeq)) {
+                            return@launch
+                        }
                         tab = PageTab.BROWSE
+                        detailOriginTab = PageTab.BROWSE
                         localSelected = null
                         selected = loaded.work()
                         detail = loaded
@@ -1630,13 +1751,16 @@ internal fun AsmrPage(ui: NativeUi) {
                         detailLoading = false
                         audioIndex = 0
                         detailTopSignal += 1
-                        status = "已打开线上详情：${loaded.work().title()}"
+                        writeStatusIfCurrent(startSeq, "已打开线上详情：${loaded.work().title()}")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
+                        if (!statusWriteAllowed(startSeq, statusSeq)) {
+                            return@launch
+                        }
                         val message = "查看作品失败：" + state.describe(failure)
-                        status = message
-                        ui.toast(message, true)
+                        writeStatusIfCurrent(startSeq, message)
+                        showToast(message, true)
                     }
                 }
             }
@@ -1647,7 +1771,7 @@ internal fun AsmrPage(ui: NativeUi) {
     val openHistoryEntry: (AsmrHistoryStore.Entry) -> Unit = { entry ->
         val workId = entry.workId()
         if (workId <= 0L) {
-            ui.toast("作品已不可用", true)
+            showToast("作品已不可用", true)
         } else {
             val local = if (entry.local()) findLocalWorkById(localWorks, workId) else null
             if (local != null) {
@@ -1657,12 +1781,18 @@ internal fun AsmrPage(ui: NativeUi) {
                 selected = null
                 detail = null
                 detailError = null
-                status = "已打开本地作品：${local.title()}"
+                reportStatus("已打开本地作品：${local.title()}")
             } else {
+                reportStatus("正在打开历史作品…")
+                val startSeq = statusSeq
                 scope.launch {
                     try {
                         val loaded = withContext(Dispatchers.IO) { state.detail(workId) }
-                        tab = PageTab.BROWSE
+                        if (!statusWriteAllowed(startSeq, statusSeq)) {
+                            return@launch
+                        }
+                        // v22：历史进入在线详情后「返回列表」回到历史浏览 Tab。
+                        detailOriginTab = PageTab.HISTORY
                         localSelected = null
                         selected = loaded.work()
                         detail = loaded
@@ -1670,12 +1800,17 @@ internal fun AsmrPage(ui: NativeUi) {
                         detailLoading = false
                         audioIndex = 0
                         detailTopSignal += 1
-                        status = "已打开线上详情：${loaded.work().title()}"
+                        writeStatusIfCurrent(startSeq, "已打开线上详情：${loaded.work().title()}")
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
-                        ui.toast("作品已不可用", true)
-                        status = "打开历史作品失败：" + state.describe(failure)
+                        if (!statusWriteAllowed(startSeq, statusSeq)) {
+                            return@launch
+                        }
+                        showToast("作品已不可用", true)
+                        writeStatusIfCurrent(
+                            startSeq, "打开历史作品失败：" + state.describe(failure),
+                        )
                     }
                 }
             }
@@ -1684,17 +1819,22 @@ internal fun AsmrPage(ui: NativeUi) {
 
     /** v21：删除单条历史浏览记录。 */
     val removeHistoryEntry: (AsmrHistoryStore.Entry) -> Unit = { entry ->
+        reportStatus("正在删除浏览记录…")
+        val startSeq = statusSeq
         scope.launch {
             try {
                 val removed = withContext(Dispatchers.IO) {
                     state.removeHistory(entry.workId(), entry.local())
                 }
                 historyRefresh += 1
-                status = if (removed) "已删除一条浏览记录" else "记录已不存在"
+                writeStatusIfCurrent(
+                    startSeq,
+                    if (removed) "已删除一条浏览记录" else "记录已不存在",
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "删除浏览记录失败：" + state.describe(failure)
+                writeStatusIfCurrent(startSeq, "删除浏览记录失败：" + state.describe(failure))
             }
         }
     }
@@ -1702,19 +1842,21 @@ internal fun AsmrPage(ui: NativeUi) {
     /** v21：清空全部历史浏览记录。 */
     val clearHistory: () -> Unit = {
         if (historyClearBusy) {
-            ui.toast("正在清空浏览历史…", false)
+            showToast("正在清空浏览历史…", false)
         } else {
+            reportStatus("正在清空浏览历史…")
+            val startSeq = statusSeq
             scope.launch {
                 historyClearBusy = true
                 try {
                     withContext(Dispatchers.IO) { state.clearHistory() }
                     historyRefresh += 1
                     historyClearPending = false
-                    status = "已清空浏览历史"
+                    writeStatusIfCurrent(startSeq, "已清空浏览历史")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "清空浏览历史失败：" + state.describe(failure)
+                    writeStatusIfCurrent(startSeq, "清空浏览历史失败：" + state.describe(failure))
                 } finally {
                     historyClearBusy = false
                 }
@@ -1724,6 +1866,8 @@ internal fun AsmrPage(ui: NativeUi) {
 
     /** v18：删除一条本地字幕（本地字幕 Tab）。 */
     val deleteSubtitle: (AsmrSubtitleStore.LocalSubtitle) -> Unit = { entry ->
+        reportStatus("正在删除字幕：${entry.fileName()}…")
+        val startSeq = statusSeq
         scope.launch {
             try {
                 val base = AsmrDownloads.parseDirectory(state.downloadDir())
@@ -1731,11 +1875,14 @@ internal fun AsmrPage(ui: NativeUi) {
                     if (base == null) false else AsmrSubtitleStore.delete(base, entry)
                 }
                 subtitlesRefresh += 1
-                status = if (deleted) "已删除字幕：${entry.fileName()}" else "删除字幕失败（目录不可用）"
+                writeStatusIfCurrent(
+                    startSeq,
+                    if (deleted) "已删除字幕：${entry.fileName()}" else "删除字幕失败（目录不可用）",
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "删除字幕失败：" + state.describe(failure)
+                writeStatusIfCurrent(startSeq, "删除字幕失败：" + state.describe(failure))
             }
         }
     }
@@ -1746,7 +1893,7 @@ internal fun AsmrPage(ui: NativeUi) {
         if (target == null) {
             pendingRenameSubtitle = null
         } else if (renameSubtitleBusy) {
-            ui.toast("正在重命名…", false)
+            showToast("正在重命名…", false)
         } else {
             scope.launch {
                 renameSubtitleBusy = true
@@ -1758,7 +1905,7 @@ internal fun AsmrPage(ui: NativeUi) {
                         AsmrSubtitleStore.rename(base, target, renameSubtitleText)
                     }
                     subtitlesRefresh += 1
-                    status = "已重命名字幕：${updated.fileName()}"
+                    reportStatus("已重命名字幕：${updated.fileName()}")
                     pendingRenameSubtitle = null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -1778,10 +1925,13 @@ internal fun AsmrPage(ui: NativeUi) {
         when {
             audioFiles.isEmpty() -> status = "该作品没有本地音频文件"
             currentService == null -> status = "ASMR.ONE 服务未就绪"
-            else -> scope.launch {
-                localPlaying = true
-                status = "正在开始离线播放：${work.title()}…"
-                try {
+            else -> {
+                // v23：点击瞬间即时提示，再异步构建播放队列。
+                reportStatus("正在开始离线播放：${work.title()}…")
+                val startSeq = statusSeq
+                scope.launch {
+                    localPlaying = true
+                    try {
                     val tracks = withContext(Dispatchers.IO) {
                         // v19：本地播放也要封面——读取 work.coverPath()（cover.jpg）字节，
                         // 作为所有 track 的 coverJpeg 传给宿主（host 用「封面 FLAC」方案显示封面，
@@ -1832,20 +1982,25 @@ internal fun AsmrPage(ui: NativeUi) {
                     }
                     // v20：记录最近本地播放 workId（宿主接口不可用时「返回当前播放」兜底）。
                     state.recordLocalPlayback(work.workId())
-                    status = "已开始离线播放：${work.title()}（${tracks.size} 首）"
+                    writeStatusIfCurrent(
+                        startSeq, "已开始离线播放：${work.title()}（${tracks.size} 首）",
+                    )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "离线播放失败：" + state.describe(failure)
+                    writeStatusIfCurrent(startSeq, "离线播放失败：" + state.describe(failure))
                 } finally {
                     localPlaying = false
                 }
+            }
             }
         }
     }
 
     /** v6：删除已下载作品（目录 + 本地歌词注册 + 刷新列表）。 */
     val deleteLocalWork: (AsmrLocalStore.LocalWork) -> Unit = { work ->
+        reportStatus("正在删除下载：${work.title()}…")
+        val startSeq = statusSeq
         scope.launch {
             try {
                 val base = AsmrDownloads.parseDirectory(state.downloadDir())
@@ -1859,7 +2014,10 @@ internal fun AsmrPage(ui: NativeUi) {
                 } catch (_: Throwable) {
                     // 忽略歌词注销失败。
                 }
-                status = if (deleted) "已删除下载：${work.title()}" else "删除失败（目录不可用）"
+                writeStatusIfCurrent(
+                    startSeq,
+                    if (deleted) "已删除下载：${work.title()}" else "删除失败（目录不可用）",
+                )
                 if (deleted) {
                     localSelected = null
                     localRefresh += 1
@@ -1867,7 +2025,7 @@ internal fun AsmrPage(ui: NativeUi) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "删除失败：" + state.describe(failure)
+                writeStatusIfCurrent(startSeq, "删除失败：" + state.describe(failure))
             }
         }
     }
@@ -1879,7 +2037,7 @@ internal fun AsmrPage(ui: NativeUi) {
         if (pending == null) {
             // 没有待删除目标时忽略。
         } else if (pendingDeleteBusy) {
-            ui.toast("正在删除文件…", false)
+            showToast("正在删除文件…", false)
         } else {
             scope.launch {
                 pendingDeleteBusy = true
@@ -1888,7 +2046,7 @@ internal fun AsmrPage(ui: NativeUi) {
                     val work = pending.first
                     val file = pending.second
                     if (base == null) {
-                        ui.toast("存储目录不可用，无法删除文件", true)
+                        showToast("存储目录不可用，无法删除文件", true)
                     } else {
                         val key = AsmrLocalStore.keyOf(file.hash(), file.title(), file.folder())
                         val updated = withContext(Dispatchers.IO) {
@@ -1896,19 +2054,19 @@ internal fun AsmrPage(ui: NativeUi) {
                         }
                         if (updated == null) {
                             localSelected = null
-                            status = "作品已全部删除"
-                            ui.toast("作品已全部删除", false)
+                            reportStatus("作品已全部删除")
+                            showToast("作品已全部删除", false)
                         } else {
                             localSelected = updated
-                            status = "已删除文件：${file.title()}"
-                            ui.toast("已删除文件：${file.title()}", false)
+                            reportStatus("已删除文件：${file.title()}")
+                            showToast("已删除文件：${file.title()}", false)
                         }
                         localRefresh += 1
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    ui.toast("删除文件失败：" + state.describe(failure), true)
+                    showToast("删除文件失败：" + state.describe(failure), true)
                 } finally {
                     pendingDeleteBusy = false
                     pendingDeleteFile = null
@@ -1924,7 +2082,7 @@ internal fun AsmrPage(ui: NativeUi) {
             currentService == null -> status = "ASMR.ONE 服务未就绪"
             base == null -> status = "请先在配置页填写存储目录（download.dir）"
             else -> scope.launch {
-                status = "正在准备重新下载：${work.title()}…"
+                reportStatus("正在准备重新下载：${work.title()}…")
                 try {
                     val refreshed = withContext(Dispatchers.IO) { state.detail(work.workId()) }
                     val allFiles = state.allFiles(refreshed)
@@ -1936,8 +2094,8 @@ internal fun AsmrPage(ui: NativeUi) {
                         AsmrLocalStore.fileKey(it) !in existingKeys
                     }
                     if (missing.isEmpty()) {
-                        ui.toast("已全部下载", false)
-                        status = "已全部下载"
+                        showToast("已全部下载", false)
+                        reportStatus("已全部下载")
                     } else {
                         val cover = if (refreshed.work().coverUrl().isNotBlank()) {
                             withContext(Dispatchers.IO) { state.cover(refreshed.work().coverUrl()) }
@@ -1950,24 +2108,32 @@ internal fun AsmrPage(ui: NativeUi) {
                             )
                         }
                         if (task == null) {
-                            ui.toast("该作品已在下载队列中", true)
-                            status = "该作品已在下载队列中"
+                            showToast("该作品已在下载队列中", true)
+                            reportStatus("该作品已在下载队列中")
                         } else {
-                            ui.toast("已提交重新下载：${missing.size} 个文件", false)
-                            status = "已提交重新下载（${missing.size} 个文件），进度见「已下载」页"
+                            showToast("已提交重新下载：${missing.size} 个文件", false)
+                            reportStatus("已提交重新下载（${missing.size} 个文件），进度见「已下载」页")
                             downloadWake += 1
                         }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "重新下载失败：" + state.describe(failure)
+                    reportStatus("重新下载失败：" + state.describe(failure))
                 }
             }
         }
     }
-    // 浏览（列表/搜索/热门）：筛选在无关键词时也生效；R18 关闭时客户端过滤 + 自动补页。
-    LaunchedEffect(appliedQuery, popular, page, reloadToken, order, ascending, subtitleOnly, showR18) {
+    // 浏览（列表/搜索/热门）：筛选在无关键词时也生效；始终使用服务端分页与 totalCount。
+    LaunchedEffect(
+        appliedQuery,
+        popular,
+        page,
+        reloadToken,
+        browseFilter.order,
+        browseFilter.ascending,
+        browseFilter.subtitleOnly,
+    ) {
         if (service == null) {
             error = "ASMR.ONE 服务未就绪，请重新启用插件"
             return@LaunchedEffect
@@ -1976,72 +2142,32 @@ internal fun AsmrPage(ui: NativeUi) {
         error = null
         try {
             val wanted = state.pageSize()
-            val hideR18 = !showR18
-            val startRaw = when {
-                page <= rawStarts.size -> rawStarts[page - 1]
-                else -> nextRawStart
-            }
-            var raw = startRaw
-            var lastRaw = startRaw - 1
-            var emptyStreak = 0
-            var exhausted = false
-            var guard = 0
-            val collected = ArrayList<AsmrWork>(wanted)
-            var serverTotal = -1L
-            var serverPageSize = wanted
-            while (collected.size < wanted && emptyStreak < 5 && !exhausted && guard < 80) {
-                guard++
-                val rawPage = raw
-                val result = withContext(Dispatchers.IO) {
-                    when {
-                        appliedQuery.isNotBlank() -> {
-                            if (state.searchFilterAvailable()) {
-                                state.searchFiltered(
-                                    appliedQuery,
-                                    order,
-                                    if (ascending) "asc" else "desc",
-                                    subtitleOnly,
-                                    rawPage,
-                                )
-                            } else {
-                                service.search(appliedQuery, rawPage)
-                            }
-                        }
-                        else -> state.browseFiltered(
-                            rawPage,
-                            order,
-                            if (ascending) "asc" else "desc",
-                            subtitleOnly,
-                            popular,
-                        )
-                    }
+            val sort = if (browseFilter.ascending) "asc" else "desc"
+            val result = withContext(Dispatchers.IO) {
+                if (popular) {
+                    state.browseFiltered(
+                        page,
+                        browseFilter.order,
+                        sort,
+                        browseFilter.subtitleOnly,
+                        true,
+                    )
+                } else {
+                    // v23：任意 order（含 price / nsfw）走 orderedPage；失败回退旧筛选接口。
+                    state.orderedPage(
+                        appliedQuery,
+                        page,
+                        browseFilter.order,
+                        sort,
+                        browseFilter.subtitleOnly,
+                    )
                 }
-                serverTotal = result.totalCount()
-                serverPageSize = result.pageSize()
-                val items = if (hideR18) result.items().filter { !it.nsfw() } else result.items()
-                collected.addAll(items)
-                if (items.isEmpty()) emptyStreak++ else emptyStreak = 0
-                lastRaw = rawPage
-                exhausted = serverTotal >= 0L &&
-                    rawPage.toLong() * serverPageSize.toLong() >= serverTotal
-                raw++
             }
-            works = collected.take(wanted)
-            total = if (hideR18) -1L else serverTotal
-            pageSize = wanted
-            hasNextPage = !exhausted
-            nextRawStart = lastRaw + 1
-            val starts = rawStarts.toMutableList()
-            while (starts.size < page) {
-                starts.add(starts.last())
-            }
-            starts[page - 1] = startRaw
-            rawStarts = starts
-            filterNote = when {
-                !hideR18 -> ""
-                collected.size < wanted -> "已过滤 R18，已自动补页（本页 ${collected.size} 个）"
-                else -> "已过滤 R18，已自动补页"
-            }
+            works = result.items()
+            total = result.totalCount()
+            pageSize = if (result.pageSize() > 0) result.pageSize() else wanted
+            hasNextPage = total < 0L ||
+                page.toLong() * pageSize.toLong() < total
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -2054,7 +2180,17 @@ internal fun AsmrPage(ui: NativeUi) {
     }
 
     // 收藏（需要登录）。
-    LaunchedEffect(tab, favPage, favReload, account) {
+    // v22：排序 / 仅字幕变化时用 task-44 的带参重载重新请求（旧后端自动回退旧签名）。
+    // v23：读取收藏 Tab 自己的筛选状态，不受浏览页影响。
+    LaunchedEffect(
+        tab,
+        favPage,
+        favReload,
+        account,
+        favFilter.order,
+        favFilter.ascending,
+        favFilter.subtitleOnly,
+    ) {
         if (tab != PageTab.FAVORITES) return@LaunchedEffect
         if (account.isBlank()) {
             favWorks = emptyList()
@@ -2068,7 +2204,16 @@ internal fun AsmrPage(ui: NativeUi) {
         favLoading = true
         favError = null
         try {
-            val result = withContext(Dispatchers.IO) { state.reviewWorks(favPage) }
+            val sort = if (favFilter.ascending) "asc" else "desc"
+            val result = withContext(Dispatchers.IO) {
+                if (state.reviewFilterAvailable()) {
+                    state.reviewWorksFiltered(
+                        favPage, favFilter.order, sort, favFilter.subtitleOnly,
+                    )
+                } else {
+                    state.reviewWorks(favPage)
+                }
+            }
             favWorks = result.items()
             favTotal = result.totalCount()
             favPageSize = result.pageSize()
@@ -2109,7 +2254,16 @@ internal fun AsmrPage(ui: NativeUi) {
     }
 
     // 歌单内作品。
-    LaunchedEffect(selectedPlaylist, playlistWorksPage, playlistWorksReload) {
+    // v22：排序 / 仅字幕变化时用 task-44 的带参重载重新请求（旧后端自动回退旧签名）。
+    // v23：读取歌单 Tab 自己的筛选状态。
+    LaunchedEffect(
+        selectedPlaylist,
+        playlistWorksPage,
+        playlistWorksReload,
+        playlistFilter.order,
+        playlistFilter.ascending,
+        playlistFilter.subtitleOnly,
+    ) {
         val target = selectedPlaylist ?: return@LaunchedEffect
         if (!state.playlistWorksAvailable()) {
             playlistWorksError = "歌单作品接口准备中：等待数据接口更新后再试。"
@@ -2118,8 +2272,16 @@ internal fun AsmrPage(ui: NativeUi) {
         playlistWorksLoading = true
         playlistWorksError = null
         try {
+            val sort = if (playlistFilter.ascending) "asc" else "desc"
             val result = withContext(Dispatchers.IO) {
-                state.playlistWorks(target.id(), playlistWorksPage)
+                if (state.playlistWorksFilterAvailable()) {
+                    state.playlistWorksFiltered(
+                        target.id(), playlistWorksPage,
+                        playlistFilter.order, sort, playlistFilter.subtitleOnly,
+                    )
+                } else {
+                    state.playlistWorks(target.id(), playlistWorksPage)
+                }
             }
             playlistWorks = result.items()
             playlistWorksTotal = result.totalCount()
@@ -2136,16 +2298,22 @@ internal fun AsmrPage(ui: NativeUi) {
 
     LaunchedEffect(selected) {
         val work = selected ?: return@LaunchedEffect
+        val startSeq = statusSeq
         detail = null
         detailError = null
         detailLoading = true
         audioIndex = 0
         try {
             detail = withContext(Dispatchers.IO) { state.detail(work.id()) }
+            // v23：加载完成（seq 未被新操作覆盖）才写「已打开」；若已被播放等提示取代则不覆盖。
+            if (status.startsWith("正在加载作品详情")) {
+                writeStatusIfCurrent(startSeq, "已打开线上详情：" + work.title())
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             detailError = state.describe(failure)
+            writeStatusIfCurrent(startSeq, "加载作品详情失败：" + state.describe(failure))
         } finally {
             detailLoading = false
         }
@@ -2153,24 +2321,26 @@ internal fun AsmrPage(ui: NativeUi) {
 
     val playDetail: (AsmrWorkDetail?, Int) -> Unit = { target, index ->
         if (target == null) {
-            status = "请先打开作品详情"
+            reportStatus("请先打开作品详情")
         } else if (!playing) {
             playing = true
-            status = "正在提交到 Salt 播放队列…"
+            reportStatus("正在提交到 Salt 播放队列…")
+            val startSeq = statusSeq
             scope.launch {
                 try {
                     val targetDetail = target
-                    status = withContext(Dispatchers.IO) {
+                    val message = withContext(Dispatchers.IO) {
                         // v18：播放前注册该作品已上传的本地字幕（在线播放也能生效）。
                         registerUploadedOnlineSubtitles(
                             AsmrDownloads.parseDirectory(state.downloadDir()), targetDetail,
                         )
                         state.play(targetDetail, index)
                     }
+                    writeStatusIfCurrent(startSeq, message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "播放失败：" + state.describe(failure)
+                    writeStatusIfCurrent(startSeq, "播放失败：" + state.describe(failure))
                 } finally {
                     playing = false
                 }
@@ -2183,21 +2353,23 @@ internal fun AsmrPage(ui: NativeUi) {
         val work = target?.work()
         if (target != null && work != null && !playing) {
             playing = true
-            status = "正在播放单曲：" + file.title()
+            reportStatus("正在播放单曲：" + file.title())
+            val startSeq = statusSeq
             scope.launch {
                 try {
                     // 只把这一首提交给 Salt：点哪个播哪个。
                     val single = AsmrWorkDetail(work, listOf(file), target.textFiles())
-                    status = withContext(Dispatchers.IO) {
+                    val message = withContext(Dispatchers.IO) {
                         registerUploadedOnlineSubtitles(
                             AsmrDownloads.parseDirectory(state.downloadDir()), target,
                         )
                         state.play(single, 0)
                     }
+                    writeStatusIfCurrent(startSeq, message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {
-                    status = "播放失败：" + state.describe(failure)
+                    writeStatusIfCurrent(startSeq, "播放失败：" + state.describe(failure))
                 } finally {
                     playing = false
                 }
@@ -2208,28 +2380,39 @@ internal fun AsmrPage(ui: NativeUi) {
     val submitSearch: () -> Unit = {
         appliedQuery = query.trim()
         page = 1
-        rawStarts = listOf(1)
-        nextRawStart = 1
         reloadToken += 1
     }
 
-    val openDetail: (AsmrWork) -> Unit = { work -> selected = work }
+    val openDetail: (AsmrWork) -> Unit = { work ->
+        // v22：记录进入详情时的 Tab，供详情页「返回列表」回到原 Tab。
+        detailOriginTab = tab
+        // v23：点击瞬间立即更新底部提示，详情内容由 LaunchedEffect 异步加载。
+        reportStatus("正在加载作品详情：${work.title()}…")
+        selected = work
+    }
     val playWork: (AsmrWork) -> Unit = { work ->
+        detailOriginTab = tab
+        reportStatus("正在加载作品详情：" + work.title() + "…")
+        val startSeq = statusSeq
         selected = work
         scope.launch {
             try {
                 val loaded = withContext(Dispatchers.IO) { state.detail(work.id()) }
-                status = withContext(Dispatchers.IO) {
+                if (!statusWriteAllowed(startSeq, statusSeq)) {
+                    return@launch
+                }
+                val message = withContext(Dispatchers.IO) {
                     // v18：播放前注册该作品已上传的本地字幕。
                     registerUploadedOnlineSubtitles(
                         AsmrDownloads.parseDirectory(state.downloadDir()), loaded,
                     )
                     state.play(loaded, 0)
                 }
+                writeStatusIfCurrent(startSeq, message)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                status = "播放失败：" + state.describe(failure)
+                writeStatusIfCurrent(startSeq, "播放失败：" + state.describe(failure))
             }
         }
     }
@@ -2248,12 +2431,14 @@ internal fun AsmrPage(ui: NativeUi) {
                         loginBusy = true
                         scope.launch {
                             try {
-                                status = withContext(Dispatchers.IO) { state.logout().get() }
+                                // v23：IO 只取结果，回主线程再写 Compose 状态。
+                                val message = withContext(Dispatchers.IO) { state.logout().get() }
+                                reportStatus(message)
                                 account = state.accountName()
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Throwable) {
-                                status = "登出失败：" + state.describe(failure)
+                                reportStatus("登出失败：" + state.describe(failure))
                             } finally {
                                 loginBusy = false
                             }
@@ -2276,8 +2461,7 @@ internal fun AsmrPage(ui: NativeUi) {
             StatusBar(
                 ui,
                 palette,
-                status.ifBlank { "提示：单击作品查看详情，双击直接播放" } +
-                    if (filterNote.isBlank()) "" else " · " + filterNote,
+                status.ifBlank { "提示：单击作品查看详情，双击直接播放" },
                 domainText + " · " + state.cacheState(),
             )
             TabsRow(
@@ -2289,23 +2473,33 @@ internal fun AsmrPage(ui: NativeUi) {
                     // 再回到该 Tab 的根列表；否则「浏览详情里点浏览」只会改 tab，内容区仍优先
                     // 渲染 detail（旧逻辑只在 next != BROWSE 时清 detail）。
                     // 已在根列表时这些赋值都是幂等的（清空/置 null 不改变界面）。
+                    // v23：先判断是否从详情/关联搜索返回，再同步更新底部提示并自增 statusSeq，
+                    // 旧详情/播放异步回调因 seq 不匹配不会覆盖这条新提示。
+                    val leavingDeep = selected != null || detail != null ||
+                        detailError != null || detailLoading ||
+                        localSelected != null || scopeTitle != null ||
+                        scopeReturnDetail != null
                     selected = null
                     detail = null
                     detailError = null
                     detailLoading = false
                     localSelected = null
                     scopeTitle = null
+                    scopeTag = ""
                     scopeWorks = emptyList()
                     scopeError = null
                     scopeLoading = false
                     scopeCircleId = 0L
                     scopeVaName = ""
                     scopeReturnDetail = null
+                    scopeReturnLocal = null
                     selectedPlaylist = null
                     playlistWorks = emptyList()
                     playlistWorksError = null
                     subtitleGroupWorkId = 0L
+                    detailOriginTab = next
                     tab = next
+                    reportStatus(tabSwitchStatus(next.label, leavingDeep))
                 },
             )
             if (detail == null) {
@@ -2325,8 +2519,6 @@ internal fun AsmrPage(ui: NativeUi) {
                                 appliedQuery = ""
                                 scopeTitle = null
                                 page = 1
-                                rawStarts = listOf(1)
-                                nextRawStart = 1
                                 reloadToken += 1
                             },
                             searching = loading,
@@ -2336,14 +2528,9 @@ internal fun AsmrPage(ui: NativeUi) {
                             onSourceChange = { sourcePopular ->
                                 popular = sourcePopular
                                 page = 1
-                                rawStarts = listOf(1)
-                                nextRawStart = 1
                                 reloadToken += 1
                             },
-                            page = page,
-                            hasNext = if (!showR18) {
-                                hasNextPage
-                            } else if (total >= 0) {
+                            hasNext = if (total >= 0) {
                                 (page.toLong() * pageSize.toLong()) < total
                             } else {
                                 works.isNotEmpty()
@@ -2359,74 +2546,57 @@ internal fun AsmrPage(ui: NativeUi) {
                                 }
                             },
                             onSearch = submitSearch,
-                        )
-                        FilterRow(
-                            ui = ui,
-                            palette = palette,
-                            order = order,
-                            ascending = ascending,
-                            subtitleOnly = subtitleOnly,
-                            filterAvailable = if (appliedQuery.isNotBlank()) {
-                                state.searchFilterAvailable()
-                            } else {
-                                state.browseFilterAvailable()
-                            },
-                            effective = true,
-                            popular = popular,
-                            showR18 = showR18,
-                            onToggleR18 = { showR18 = !showR18 },
-                            onOrder = { next ->
-                                order = next
-                                page = 1
-                                rawStarts = listOf(1)
-                                nextRawStart = 1
-                                reloadToken += 1
-                            },
-                            onDirection = {
-                                ascending = !ascending
-                                page = 1
-                                rawStarts = listOf(1)
-                                nextRawStart = 1
-                                reloadToken += 1
-                            },
-                            onSubtitleOnly = {
-                                subtitleOnly = !subtitleOnly
-                                page = 1
-                                rawStarts = listOf(1)
-                                nextRawStart = 1
-                                reloadToken += 1
+                            filterOpen = browseFilter.filterOpen,
+                            onToggleFilter = {
+                                browseFilter.filterOpen = !browseFilter.filterOpen
                             },
                             jump = {
                                 PageJump(
                                     ui = ui,
                                     palette = palette,
-                                    current = page,
                                     totalPages = if (total >= 0) {
-                                        (((total + pageSize - 1) / pageSize).toInt()).coerceAtLeast(1)
+                                        pageCount(total, pageSize)
                                     } else {
                                         page + 1
                                     },
-                                    onJump = { target ->
-                                        page = target.coerceAtLeast(1)
-                                        if (page > rawStarts.size) {
-                                            nextRawStart = rawStarts.lastOrNull() ?: 1
-                                        }
-                                    },
+                                    onJump = { target -> page = target.coerceAtLeast(1) },
                                 )
                             },
                         )
-                        if (filterNote.isNotEmpty()) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                ui.text(
-                                    filterNote + if (!showR18) " · 服务端不支持 nsfw 过滤，已客户端补页" else "",
-                                    Modifier,
-                                    palette.sub().copy(color = Color(palette.accent().toULong())),
-                                    currentComposer,
-                                )
-                            }
+                        // v24：筛选行默认收起；排序/方向/仅字幕显示在控制行下方。
+                        if (browseFilter.filterOpen) {
+                            FilterRow(
+                                ui = ui,
+                                palette = palette,
+                                order = browseFilter.order,
+                                ascending = browseFilter.ascending,
+                                subtitleOnly = browseFilter.subtitleOnly,
+                                filterAvailable = if (appliedQuery.isNotBlank()) {
+                                    state.searchFilterAvailable()
+                                } else {
+                                    state.browseFilterAvailable()
+                                },
+                                effective = true,
+                                popular = popular,
+                                onOrder = { next ->
+                                    browseFilter.order = next
+                                    browseFilter.ascending = normalizeDirection(
+                                        next, browseFilter.ascending,
+                                    )
+                                    page = 1
+                                    reloadToken += 1
+                                },
+                                onDirection = {
+                                    browseFilter.ascending = !browseFilter.ascending
+                                    page = 1
+                                    reloadToken += 1
+                                },
+                                onSubtitleOnly = {
+                                    browseFilter.subtitleOnly = !browseFilter.subtitleOnly
+                                    page = 1
+                                    reloadToken += 1
+                                },
+                            )
                         }
                         StatusRow(
                             ui = ui,
@@ -2440,52 +2610,83 @@ internal fun AsmrPage(ui: NativeUi) {
                         )
                     }
 
-                    PageTab.FAVORITES -> SectionHeader(
-                        ui = ui,
-                        palette = palette,
-                        title = "我的收藏",
-                        subtitle = when {
-                            account.isBlank() -> "需要登录后查看收藏"
-                            favError != null -> "加载失败"
-                            favLoading -> "正在加载…"
-                            favTotal >= 0 -> "共 $favTotal 个作品 · 第 $favPage 页"
-                            else -> "第 $favPage 页"
-                        },
-                        jump = {
-                            PageJump(
-                                ui = ui,
-                                palette = palette,
-                                current = favPage,
-                                totalPages = if (favTotal >= 0) {
-                                    (((favTotal + favPageSize - 1) / favPageSize).toInt()).coerceAtLeast(1)
-                                } else {
-                                    favPage + 1
-                                },
-                                onJump = { target -> favPage = target.coerceAtLeast(1) },
-                            )
-                        },                        pager = {
-                            Pager(
-                                ui = ui,
-                                palette = palette,
-                                page = favPage,
-                                total = favTotal,
-                                pageSize = favPageSize,
-                                count = favWorks.size,
-                                onPrevious = if (favPage > 1) {
-                                    { favPage -= 1 }
-                                } else {
-                                    null
-                                },
-                                onNext = {
-                                    if (favTotal < 0
-                                        || (favPage.toLong() * favPageSize.toLong()) < favTotal
-                                    ) {
-                                        favPage += 1
+                    PageTab.FAVORITES -> {
+                        // v22：每页作品数 → 页码信息放 subtitle（Pager 只留上一页/下一页）。
+                        val favPages = pageCount(favTotal, favPageSize)
+                        SectionHeader(
+                            ui = ui,
+                            palette = palette,
+                            title = "我的收藏",
+                            subtitle = when {
+                                account.isBlank() -> "需要登录后查看收藏"
+                                favError != null -> "加载失败"
+                                favLoading -> "正在加载…"
+                                favTotal >= 0 && favPages > 0 ->
+                                    "共 $favTotal 个作品 · 第 $favPage / $favPages 页"
+                                else -> "第 $favPage 页"
+                            },
+                            pager = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Pager(
+                                        ui = ui,
+                                        palette = palette,
+                                        onPrevious = if (favPage > 1) {
+                                            { favPage -= 1 }
+                                        } else {
+                                            null
+                                        },
+                                        hasNext = favTotal < 0 ||
+                                            (favPage.toLong() * favPageSize.toLong()) < favTotal,
+                                        onNext = { favPage += 1 },
+                                    )
+                                    // v24：跳转框在「下一页」右侧（按钮左 + 页码框右）。
+                                    PageJump(
+                                        ui = ui,
+                                        palette = palette,
+                                        totalPages = if (favPages > 0) favPages else favPage + 1,
+                                        onJump = { target -> favPage = target.coerceAtLeast(1) },
+                                    )
+                                    TabButton(ui, palette, "筛选", favFilter.filterOpen) {
+                                        favFilter.filterOpen = !favFilter.filterOpen
                                     }
+                                }
+                            },
+                        )
+                        // v23：收藏筛选行使用收藏 Tab 自己的状态（与浏览页互不影响）。
+                        if (favFilter.filterOpen) {
+                            FilterRow(
+                                ui = ui,
+                                palette = palette,
+                                order = favFilter.order,
+                                ascending = favFilter.ascending,
+                                subtitleOnly = favFilter.subtitleOnly,
+                                filterAvailable = state.reviewFilterAvailable(),
+                                effective = true,
+                                popular = false,
+                                onOrder = { next ->
+                                    favFilter.order = next
+                                    favFilter.ascending = normalizeDirection(
+                                        next, favFilter.ascending,
+                                    )
+                                    favPage = 1
+                                    favReload += 1
+                                },
+                                onDirection = {
+                                    favFilter.ascending = !favFilter.ascending
+                                    favPage = 1
+                                    favReload += 1
+                                },
+                                onSubtitleOnly = {
+                                    favFilter.subtitleOnly = !favFilter.subtitleOnly
+                                    favPage = 1
+                                    favReload += 1
                                 },
                             )
-                        },
-                    )
+                        }
+                    }
 
                     PageTab.DOWNLOADED -> SectionHeader(
                         ui = ui,
@@ -2542,79 +2743,112 @@ internal fun AsmrPage(ui: NativeUi) {
                         )
                     }
 
-                    PageTab.PLAYLISTS -> SectionHeader(
-                        ui = ui,
-                        palette = palette,
-                        title = if (selectedPlaylist == null) {
-                            "我的歌单"
-                        } else {
-                            "歌单 · " + displayPlaylistName(selectedPlaylist?.name() ?: "")
-                        },
-                        subtitle = when {
-                            account.isBlank() -> "需要登录后查看歌单"
-                            selectedPlaylist == null && playlistError != null -> "加载失败"
-                            selectedPlaylist == null && playlistLoading -> "正在加载…"
-                            selectedPlaylist != null && playlistWorksError != null -> "加载失败"
-                            selectedPlaylist != null && playlistWorksLoading -> "正在加载…"
-                            selectedPlaylist == null -> "共 ${playlists.size} 个歌单"
-                            playlistWorksTotal >= 0 ->
-                                "共 $playlistWorksTotal 个作品 · 第 $playlistWorksPage 页"
-                            else -> "第 $playlistWorksPage 页"
-                        },
-                        onBack = if (selectedPlaylist != null) {
-                            {
-                                selectedPlaylist = null
-                                playlistWorks = emptyList()
-                                playlistWorksError = null
-                                playlistWorksPage = 1
-                            }
-                        } else {
-                            null
-                        },
-                        jump = if (selectedPlaylist != null) {
-                            {
-                                PageJump(
-                                    ui = ui,
-                                    palette = palette,
-                                    current = playlistWorksPage,
-                                    totalPages = if (playlistWorksTotal >= 0) {
-                                        (((playlistWorksTotal + playlistWorksSize - 1) / playlistWorksSize).toInt()).coerceAtLeast(1)
-                                    } else {
-                                        playlistWorksPage + 1
-                                    },
-                                    onJump = { target -> playlistWorksPage = target.coerceAtLeast(1) },
-                                )
-                            }
-                        } else {
-                            null
-                        },                        pager = if (selectedPlaylist != null) {
-                            {
-                                Pager(
-                                    ui = ui,
-                                    palette = palette,
-                                    page = playlistWorksPage,
-                                    total = playlistWorksTotal,
-                                    pageSize = playlistWorksSize,
-                                    count = playlistWorks.size,
-                                    onPrevious = if (playlistWorksPage > 1) {
-                                        { playlistWorksPage -= 1 }
-                                    } else {
-                                        null
-                                    },
-                                    onNext = {
-                                        if (playlistWorksTotal < 0
-                                            || (playlistWorksPage.toLong() * playlistWorksSize.toLong())
-                                            < playlistWorksTotal
-                                        ) {
-                                            playlistWorksPage += 1
+                    PageTab.PLAYLISTS -> {
+                        // v22：选中歌单时页码信息放 subtitle（Pager 只留上一页/下一页）。
+                        val playlistPages = pageCount(playlistWorksTotal, playlistWorksSize)
+                        SectionHeader(
+                            ui = ui,
+                            palette = palette,
+                            title = if (selectedPlaylist == null) {
+                                "我的歌单"
+                            } else {
+                                "歌单 · " + displayPlaylistName(selectedPlaylist?.name() ?: "")
+                            },
+                            subtitle = when {
+                                account.isBlank() -> "需要登录后查看歌单"
+                                selectedPlaylist == null && playlistError != null -> "加载失败"
+                                selectedPlaylist == null && playlistLoading -> "正在加载…"
+                                selectedPlaylist != null && playlistWorksError != null -> "加载失败"
+                                selectedPlaylist != null && playlistWorksLoading -> "正在加载…"
+                                selectedPlaylist == null -> "共 ${playlists.size} 个歌单"
+                                playlistWorksTotal >= 0 && playlistPages > 0 ->
+                                    "共 $playlistWorksTotal 个作品 · " +
+                                        "第 $playlistWorksPage / $playlistPages 页"
+                                else -> "第 $playlistWorksPage 页"
+                            },
+                            onBack = if (selectedPlaylist != null) {
+                                {
+                                    selectedPlaylist = null
+                                    playlistWorks = emptyList()
+                                    playlistWorksError = null
+                                    playlistWorksPage = 1
+                                }
+                            } else {
+                                null
+                            },
+                            pager = if (selectedPlaylist != null) {
+                                {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Pager(
+                                            ui = ui,
+                                            palette = palette,
+                                            onPrevious = if (playlistWorksPage > 1) {
+                                                { playlistWorksPage -= 1 }
+                                            } else {
+                                                null
+                                            },
+                                            hasNext = playlistWorksTotal < 0 ||
+                                                (playlistWorksPage.toLong() *
+                                                    playlistWorksSize.toLong()) < playlistWorksTotal,
+                                            onNext = { playlistWorksPage += 1 },
+                                        )
+                                        // v24：跳转框在「下一页」右侧。
+                                        PageJump(
+                                            ui = ui,
+                                            palette = palette,
+                                            totalPages = if (playlistPages > 0) {
+                                                playlistPages
+                                            } else {
+                                                playlistWorksPage + 1
+                                            },
+                                            onJump = { target ->
+                                                playlistWorksPage = target.coerceAtLeast(1)
+                                            },
+                                        )
+                                        TabButton(ui, palette, "筛选", playlistFilter.filterOpen) {
+                                            playlistFilter.filterOpen = !playlistFilter.filterOpen
                                         }
-                                    },
-                                )
-                            }
-                        } else {
-                            null
-                        },
-                    )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
+                        )
+                        // v23：歌单筛选行使用歌单 Tab 自己的状态（与浏览/收藏互不影响）。
+                        if (selectedPlaylist != null && playlistFilter.filterOpen) {
+                            FilterRow(
+                                ui = ui,
+                                palette = palette,
+                                order = playlistFilter.order,
+                                ascending = playlistFilter.ascending,
+                                subtitleOnly = playlistFilter.subtitleOnly,
+                                filterAvailable = state.playlistWorksFilterAvailable(),
+                                effective = true,
+                                popular = false,
+                                onOrder = { next ->
+                                    playlistFilter.order = next
+                                    playlistFilter.ascending = normalizeDirection(
+                                        next, playlistFilter.ascending,
+                                    )
+                                    playlistWorksPage = 1
+                                    playlistWorksReload += 1
+                                },
+                                onDirection = {
+                                    playlistFilter.ascending = !playlistFilter.ascending
+                                    playlistWorksPage = 1
+                                    playlistWorksReload += 1
+                                },
+                                onSubtitleOnly = {
+                                    playlistFilter.subtitleOnly = !playlistFilter.subtitleOnly
+                                    playlistWorksPage = 1
+                                    playlistWorksReload += 1
+                                },
+                            )
+                        }
+                    }
 
                     PageTab.HISTORY -> SectionHeader(
                         ui = ui,
@@ -2671,11 +2905,27 @@ internal fun AsmrPage(ui: NativeUi) {
                             playSingle(file)
                         },
                         onPlayAll = { playDetail(detail, 0) },
-                        onPlaySelected = { playDetail(detail, audioIndex) },
                         onBack = {
+                            // v22：返回进入详情时的 Tab（收藏/歌单/历史/浏览），而不是固定回浏览页。
+                            val origin = detailOriginTab
                             selected = null
                             detail = null
                             detailError = null
+                            detailLoading = false
+                            scopeTitle = null
+                            scopeTag = ""
+                            scopeWorks = emptyList()
+                            scopeError = null
+                            scopeReturnDetail = null
+                            scopeReturnLocal = null
+                            detailOriginTab = PageTab.BROWSE
+                            tab = when (origin) {
+                                PageTab.FAVORITES, PageTab.PLAYLISTS,
+                                PageTab.HISTORY, PageTab.DOWNLOADED,
+                                PageTab.SUBTITLES -> origin
+                                else -> PageTab.BROWSE
+                            }
+                            reportStatus("已返回列表")
                         },
                         playing = playing,
                         onStatus = { message -> status = message },
@@ -2692,6 +2942,7 @@ internal fun AsmrPage(ui: NativeUi) {
                         onPreviewCover = { coverWork -> previewCover(coverWork) },
                         onOpenCircle = openCircle,
                         onOpenVa = openVa,
+                        onOpenTag = openTag,
                         onUploadSubtitle = uploadSubtitle,
                         detailTopSignal = detailTopSignal,
                     )
@@ -2718,31 +2969,58 @@ internal fun AsmrPage(ui: NativeUi) {
                         onPreviewImages = previewLocalImages,
                         onUploadSubtitle = uploadSubtitle,
                         onOpenOnline = openLocalWorkOnline,
+                        onOpenTag = openTag,
                         onReveal = { work -> revealLocalPath(work.dir()?.toString().orEmpty()) },
                         onStatus = { message -> status = message },
                     )
 
-                    tab == PageTab.BROWSE && scopeTitle != null -> ScopeWorksContent(
+                    // v22：scope 不再强制切到浏览 Tab；从收藏/歌单/历史详情进入社团/声优后仍保留原 Tab。
+                    scopeTitle != null -> ScopeWorksContent(
                         ui = ui,
                         palette = palette,
                         columns = columns,
                         title = scopeTitle ?: "",
                         downloadedWorkIds = downloadedWorkIds,
-                        works = visible(scopeWorks, showR18),
+                        works = scopeWorks,
                         loading = scopeLoading,
                         error = scopeError,
                         page = scopePage,
-                        backLabel = if (scopeReturnDetail != null) "返回作品" else "返回浏览",
+                        backLabel = if (scopeReturnDetail != null || scopeReturnLocal != null) {
+                            "返回作品"
+                        } else {
+                            "返回列表"
+                        },
                         onBack = {
                             val origin = scopeReturnDetail
+                            val originLocal = scopeReturnLocal
                             scopeTitle = null
+                            scopeTag = ""
                             scopeWorks = emptyList()
                             scopeError = null
+                            scopeReturnDetail = null
+                            scopeReturnLocal = null
+                            detail = null
+                            localSelected = null
                             if (origin != null) {
                                 detail = origin
                                 detailTopSignal += 1
-                                scopeReturnDetail = null
-                                status = "已返回作品详情"
+                                reportStatus("已返回作品详情")
+                            } else if (originLocal != null) {
+                                // v25：标签搜索来自本地详情；本地作品仍在则回本地详情，否则回已下载列表。
+                                val stillThere = originLocal.dir()?.let {
+                                    java.nio.file.Files.isDirectory(it)
+                                } ?: false
+                                if (stillThere) {
+                                    localSelected = originLocal
+                                    reportStatus("已返回本地详情")
+                                } else {
+                                    tab = PageTab.DOWNLOADED
+                                    showToast("本地作品已不可用，已返回已下载列表", true)
+                                    reportStatus("已返回已下载列表")
+                                }
+                            } else {
+                                // 无来源详情：留在当前 Tab 的根列表。
+                                reportStatus("已返回列表")
                             }
                         },
                         onOpen = openDetail,
@@ -2769,12 +3047,12 @@ internal fun AsmrPage(ui: NativeUi) {
                                 (error ?: "加载失败") + "；网络可用后可切换到「已下载」离线收听。",
                                 retry = { reloadToken += 1 },
                             )
-                            visible(works, showR18).isEmpty() ->
+                            works.isEmpty() ->
                                 Notice(ui, palette, "没有找到作品，换个关键词或来源试试。")
                             else -> WorkGrid(
                                 ui = ui,
                                 palette = palette,
-                                works = visible(works, showR18),
+                                works = works,
                                 downloadedWorkIds = downloadedWorkIds,
                                 columns = columns,
                                 selected = selected,
@@ -2791,7 +3069,7 @@ internal fun AsmrPage(ui: NativeUi) {
                         downloadedWorkIds = downloadedWorkIds,
                         account = account,
                         available = state.favoritesAvailable(),
-                        works = visible(favWorks, showR18),
+                        works = visibleWorks(favWorks, favFilter.subtitleOnly),
                         loading = favLoading,
                         error = favError,
                         onLogin = { loginOpen = true },
@@ -2871,7 +3149,7 @@ internal fun AsmrPage(ui: NativeUi) {
                         playlistLoading = playlistLoading,
                         playlistError = playlistError,
                         selectedPlaylist = selectedPlaylist,
-                        works = visible(playlistWorks, showR18),
+                        works = visibleWorks(playlistWorks, playlistFilter.subtitleOnly),
                         worksLoading = playlistWorksLoading,
                         worksError = playlistWorksError,
                         onLogin = { loginOpen = true },
@@ -2923,7 +3201,7 @@ internal fun AsmrPage(ui: NativeUi) {
                                     state.login(loginUser.trim(), loginPassword).get()
                                 }
                                 account = state.accountName()
-                                status = message
+                                reportStatus(message)
                                 loginOpen = false
                                 loginPassword = ""
                             } catch (cancelled: CancellationException) {
@@ -3199,9 +3477,9 @@ private fun DlsiteLink(ui: NativeUi, palette: NativeUi.Palette, sourceId: String
             .background(Color(palette.accent().toULong()).copy(alpha = 0.16f))
             .clickable {
                 if (url == null) {
-                    ui.toast("该作品没有 RJ 编号，无法打开 DLsite", true)
+                    toastThrottled(ui, "该作品没有 RJ 编号，无法打开 DLsite", true)
                 } else if (!AsmrDownloads.browseUrl(url)) {
-                    ui.toast("无法打开 DLsite 链接（浏览器不可用）", true)
+                    toastThrottled(ui, "无法打开 DLsite 链接（浏览器不可用）", true)
                 }
             }
             .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -3218,6 +3496,86 @@ private fun DlsiteLink(ui: NativeUi, palette: NativeUi.Palette, sourceId: String
             "↗",
             Modifier,
             palette.sub().copy(color = Color(palette.accent().toULong()), fontSize = 12.sp),
+            currentComposer,
+        )
+    }
+}
+
+/**
+ * v25：可点击标签 chip（点击进入标签关联搜索）。
+ *
+ * <p>小内边距 + 圆角 + accent 文本，最小高度 24dp；详情信息区用 FlowRow 换行。</p>
+ */
+@Composable
+private fun TagChip(
+    ui: NativeUi,
+    palette: NativeUi.Palette,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.heightIn(min = 24.dp).clip(palette.shape())
+            .background(Color(palette.accent().toULong()).copy(alpha = 0.12f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        ui.text(
+            tag,
+            Modifier,
+            palette.sub().copy(
+                color = Color(palette.accent().toULong()),
+                fontSize = 11.sp,
+            ),
+            currentComposer,
+        )
+    }
+}
+
+/**
+ * v23：年龄分级徽标（R18 / 全年龄 / R15 等）。
+ *
+ * <p>放在 RJ 行内、DLsite 链接右侧，不再单独占一行；v24 字号加大。</p>
+ */
+@Composable
+private fun AgeBadge(ui: NativeUi, palette: NativeUi.Palette, label: String) {
+    if (label.isBlank()) {
+        return
+    }
+    Box(
+        Modifier.clip(palette.shape())
+            .background(Color(palette.accent().toULong()).copy(alpha = 0.16f))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        ui.text(
+            label,
+            Modifier,
+            palette.sub().copy(
+                color = Color(palette.accent().toULong()),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            currentComposer,
+        )
+    }
+}
+
+/** v24：「含字幕」小徽标（跟随年龄徽标同一行）。 */
+@Composable
+private fun SubtitleBadge(ui: NativeUi, palette: NativeUi.Palette) {
+    Box(
+        Modifier.clip(palette.shape())
+            .background(Color(palette.secondary().toULong()).copy(alpha = 0.18f))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        ui.text(
+            "含字幕",
+            Modifier,
+            palette.sub().copy(
+                color = Color(palette.secondary().toULong()),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            ),
             currentComposer,
         )
     }
@@ -3472,8 +3830,36 @@ private fun PreviewControlButton(
         )
     }
 }
-private fun visible(works: List<AsmrWork>, showR18: Boolean): List<AsmrWork> {
-    return if (showR18) works else works.filter { !it.nsfw() }
+/** v22：总页数（total<0 表示未知，返回 0）。 */
+private fun pageCount(total: Long, pageSize: Int): Int {
+    if (total < 0L) {
+        return 0
+    }
+    if (pageSize <= 0) {
+        return 1
+    }
+    return ((total + pageSize - 1) / pageSize).toInt().coerceAtLeast(1)
+}
+
+/** v24：仅字幕客户端过滤（收藏、歌单等服务端可能忽略筛选参数时兜底）。 */
+private fun visibleWorks(
+    works: List<AsmrWork>,
+    subtitleOnly: Boolean,
+): List<AsmrWork> {
+    if (!subtitleOnly) {
+        return works
+    }
+    val result = ArrayList<AsmrWork>(works.size)
+    var i = 0
+    while (i < works.size) {
+        val work = works[i]
+        i++
+        if (!work.hasSubtitle()) {
+            continue
+        }
+        result.add(work)
+    }
+    return result
 }
 
 // ----------------------------------------------------------------------
@@ -3602,20 +3988,21 @@ private fun SearchRow(
     onFocusChange: (Boolean) -> Unit,
     popular: Boolean,
     onSourceChange: (Boolean) -> Unit,
-    page: Int,
     hasNext: Boolean,
     onPrevious: (() -> Unit)?,
     onNext: () -> Unit,
     onSearch: () -> Unit,
+    filterOpen: Boolean,
+    onToggleFilter: () -> Unit,
+    jump: (@Composable () -> Unit)? = null,
 ) {
     val empty = field.text.isEmpty()
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    // v24：搜索框有最大宽度（聚焦时临时变宽），不再占满整行剩余宽度。
+    val searchMax = if (focused) 420.dp else 340.dp
+    val searchMin = if (focused) 240.dp else 180.dp
+    val searchBox: @Composable (Modifier) -> Unit = { boxModifier ->
         Box(
-            Modifier.weight(1f).height(36.dp).clip(palette.shape())
+            boxModifier.height(36.dp).clip(palette.shape())
                 .background(Color(palette.background().toULong()))
                 .border(
                     1.dp,
@@ -3625,14 +4012,17 @@ private fun SearchRow(
                         Color(palette.secondary().toULong()).copy(alpha = 0.55f)
                     },
                     palette.shape(),
-                )                .padding(horizontal = 12.dp),
+                )
+                .padding(horizontal = 12.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (empty) {
                 ui.text(
                     "搜索作品名 / 社团 / 声优 / RJ 号",
                     Modifier,
-                    palette.sub().copy(color = Color(palette.text().toULong()).copy(alpha = 0.55f)),
+                    palette.sub().copy(
+                        color = Color(palette.text().toULong()).copy(alpha = 0.55f),
+                    ),
                     currentComposer,
                 )
             }
@@ -3647,9 +4037,8 @@ private fun SearchRow(
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
             )
         }
-        if (!empty) {
-            ActionButton(ui, palette, "清空", onClick = onClear)
-        }
+    }
+    val searchButton: @Composable () -> Unit = {
         ActionButton(
             ui,
             palette,
@@ -3657,16 +4046,75 @@ private fun SearchRow(
             enabled = !searching,
             onClick = onSearch,
         )
-        SourceButton(ui, palette, "最新", selected = !popular) { onSourceChange(false) }
-        SourceButton(ui, palette, "热门", selected = popular) { onSourceChange(true) }
-        ActionButton(ui, palette, "上一页", enabled = onPrevious != null) { onPrevious?.invoke() }
-        ActionButton(ui, palette, "下一页", enabled = hasNext, onClick = onNext)
-        ui.text(
-            "第 $page 页",
-            Modifier,
-            palette.sub().copy(color = Color(palette.secondary().toULong())),
-            currentComposer,
-        )
+    }
+    // v24：正常宽度下单行显示 [搜索框][搜索][筛选][最新][热门][上一页][下一页][跳转+页码框]；
+    // 仅窄窗（<760dp）回退两行，并优先压缩搜索框。
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)) {
+        val narrow = maxWidth < 760.dp
+        if (narrow) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    searchBox(
+                        Modifier.weight(1f, fill = false)
+                            .widthIn(min = 180.dp, max = 320.dp),
+                    )
+                    if (!empty) {
+                        ActionButton(ui, palette, "清空", onClick = onClear)
+                    }
+                    searchButton()
+                    TabButton(ui, palette, "筛选", filterOpen) { onToggleFilter() }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SourceButton(ui, palette, "最新", selected = !popular) {
+                        onSourceChange(false)
+                    }
+                    SourceButton(ui, palette, "热门", selected = popular) {
+                        onSourceChange(true)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    ActionButton(ui, palette, "上一页", enabled = onPrevious != null) {
+                        onPrevious?.invoke()
+                    }
+                    ActionButton(ui, palette, "下一页", enabled = hasNext, onClick = onNext)
+                    if (jump != null) {
+                        jump.invoke()
+                    }
+                }
+            }
+        } else {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                searchBox(
+                    Modifier.weight(1f, fill = false)
+                        .widthIn(min = searchMin, max = searchMax),
+                )
+                if (!empty) {
+                    ActionButton(ui, palette, "清空", onClick = onClear)
+                }
+                searchButton()
+                TabButton(ui, palette, "筛选", filterOpen) { onToggleFilter() }
+                SourceButton(ui, palette, "最新", selected = !popular) { onSourceChange(false) }
+                SourceButton(ui, palette, "热门", selected = popular) { onSourceChange(true) }
+                ActionButton(ui, palette, "上一页", enabled = onPrevious != null) {
+                    onPrevious?.invoke()
+                }
+                ActionButton(ui, palette, "下一页", enabled = hasNext, onClick = onNext)
+                if (jump != null) {
+                    jump.invoke()
+                }
+            }
+        }
     }
 }
 @Composable
@@ -3679,12 +4127,9 @@ private fun FilterRow(
     filterAvailable: Boolean,
     effective: Boolean,
     popular: Boolean,
-    showR18: Boolean,
-    onToggleR18: () -> Unit,
     onOrder: (String) -> Unit,
     onDirection: () -> Unit,
     onSubtitleOnly: () -> Unit,
-    jump: (@Composable () -> Unit)? = null,
 ) {
     val hint = when {
         !filterAvailable && !popular -> "筛选接口准备中（order/sort 服务端排序，字幕客户端过滤）"
@@ -3692,6 +4137,13 @@ private fun FilterRow(
         popular -> "热门列表：筛选在客户端应用"
         !effective -> ""
         else -> ""
+    }
+    // v24：评价只支持倒序、年龄分级只支持顺序 → 方向按钮隐藏（方向由调用方自动修正）。
+    val locked = directionLocked(order)
+    val directionButton: @Composable () -> Unit = {
+        if (!locked) {
+            TabButton(ui, palette, directionLabel(ascending), ascending, onDirection)
+        }
     }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp)) {
         val narrow = maxWidth < 760.dp
@@ -3712,12 +4164,8 @@ private fun FilterRow(
                             onOrder(option.first)
                         }
                     }
-                    TabButton(ui, palette, if (ascending) "升序 ↑" else "降序 ↓", ascending, onDirection)
+                    directionButton()
                     TabButton(ui, palette, "仅字幕", subtitleOnly, onSubtitleOnly)
-                    TabButton(ui, palette, "R18", showR18, onToggleR18)
-                }
-                if (jump != null) {
-                    jump.invoke()
                 }
                 if (hint.isNotEmpty()) {
                     ui.text(
@@ -3746,12 +4194,8 @@ private fun FilterRow(
                         onOrder(option.first)
                     }
                 }
-                TabButton(ui, palette, if (ascending) "升序 ↑" else "降序 ↓", ascending, onDirection)
+                directionButton()
                 TabButton(ui, palette, "仅字幕", subtitleOnly, onSubtitleOnly)
-                TabButton(ui, palette, "R18", showR18, onToggleR18)
-                if (jump != null) {
-                    jump.invoke()
-                }
                 Spacer(Modifier.weight(1f))
                 if (hint.isNotEmpty()) {
                     ui.text(
@@ -3772,42 +4216,36 @@ private fun FilterRow(
 private fun PageJump(
     ui: NativeUi,
     palette: NativeUi.Palette,
-    current: Int,
     totalPages: Int,
     onJump: (Int) -> Unit,
 ) {
     var text by remember { mutableStateOf("") }
     var focused by remember { mutableStateOf(false) }
-    val doJump = {
-        val value = text.toIntOrNull()
-        if (value == null) {
-            ui.toast("请输入页码", true)
+    val doJump: () -> Unit = {
+        val page = clampJumpPage(text, totalPages)
+        if (page == null) {
+            toastThrottled(ui, "请输入页码", true)
         } else {
-            val max = if (totalPages > 0) totalPages else 1
-            val page = value.coerceIn(1, max)
-            if (page != value) {
-                ui.toast("页码超出范围，已跳至第 $page 页", true)
+            val raw = text.trim().toIntOrNull()
+            if (raw != null && raw != page) {
+                toastThrottled(ui, "页码超出范围，已跳至第 $page 页", true)
             } else {
-                ui.toast("已跳至第 $page 页", false)
+                toastThrottled(ui, "已跳至第 $page 页", false)
             }
             onJump(page)
             text = ""
         }
     }
-    // v15.1：跳转框用自然宽度（不 fillMaxWidth），避免与同一行的「上一页/下一页」重叠。
+    // v24：按钮在左 + 页码输入框在右（无「跳至」前缀）；输入框 44–64dp，聚焦/输入时变宽。
     Row(
         Modifier.padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        ui.text(
-            "跳至",
-            Modifier,
-            palette.sub().copy(color = Color(palette.secondary().toULong())),
-            currentComposer,
-        )
+        ActionButton(ui, palette, "跳转", enabled = totalPages > 0, onClick = doJump)
+        val widthDp = if (focused) 64 else pageInputWidthDp(text.length)
         Box(
-            Modifier.width(72.dp).height(30.dp).clip(palette.shape())
+            Modifier.width(widthDp.dp).height(30.dp).clip(palette.shape())
                 .background(Color(palette.background().toULong()))
                 .border(
                     1.dp,
@@ -3818,7 +4256,7 @@ private fun PageJump(
                     },
                     palette.shape(),
                 )
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 6.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (text.isEmpty()) {
@@ -3836,17 +4274,13 @@ private fun PageJump(
                 singleLine = true,
                 textStyle = palette.main().copy(color = Color(palette.text().toULong())),
                 cursorBrush = SolidColor(Color(palette.accent().toULong())),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done,
+                ),
                 keyboardActions = KeyboardActions(onDone = { doJump() }),
             )
         }
-        ui.text(
-            if (totalPages > 0) "/ 共 $totalPages 页" else "/ 共 ? 页",
-            Modifier,
-            palette.sub().copy(color = Color(palette.secondary().toULong())),
-            currentComposer,
-        )
-        ActionButton(ui, palette, "跳转", enabled = totalPages > 0, onClick = doJump)
     }
 }
 @Composable
@@ -3860,10 +4294,14 @@ private fun StatusRow(
     loading: Boolean,
     error: String?,
 ) {
+    // v24：分页信息合并为一行，使用服务端 totalCount。
     val summary = when {
         error != null -> "加载失败：" + error
         loading -> "正在加载…"
-        total >= 0 -> "第 $page 页 · 每页 $pageSize · 共 $total 个作品 · 本页 $count 个"
+        total >= 0 -> {
+            val pages = pageCount(total, pageSize)
+            "第 $page 页 · 共 $pages 页 · 共 $total 个作品 · 本页 $count 个"
+        }
         else -> "第 $page 页 · 本页 $count 个"
     }
     Row(
@@ -4101,33 +4539,17 @@ private fun SectionHeader(
 private fun Pager(
     ui: NativeUi,
     palette: NativeUi.Palette,
-    page: Int,
-    total: Long,
-    pageSize: Int,
-    count: Int,
     onPrevious: (() -> Unit)?,
+    hasNext: Boolean,
     onNext: () -> Unit,
 ) {
+    // v22：Pager 只保留「上一页 / 下一页」；页码 / 总数统一放在 SectionHeader subtitle。
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         ActionButton(ui, palette, "上一页", enabled = onPrevious != null) { onPrevious?.invoke() }
-        ui.text(
-            "第 $page 页" + if (total >= 0) " / 共 $total 页" else " · 本页 $count",
-            Modifier,
-            palette.sub().copy(color = Color(palette.secondary().toULong())),
-            1,
-            1,
-            currentComposer,
-        )
-        ActionButton(
-            ui,
-            palette,
-            "下一页",
-            enabled = total < 0 || (page.toLong() * pageSize.toLong()) < total,
-            onClick = onNext,
-        )
+        ActionButton(ui, palette, "下一页", enabled = hasNext, onClick = onNext)
     }
 }
 
@@ -4211,9 +4633,8 @@ private fun ScopeWorksContent(
             )
             ActionButton(ui, palette, "上一页", enabled = onPrevious != null) { onPrevious?.invoke() }
             ActionButton(ui, palette, "下一页", enabled = onNext != null) { onNext?.invoke() }
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-            PageJump(ui, palette, page, totalPages, onJump)
+            // v24：跳转框在「下一页」右侧（按钮左 + 页码框右）。
+            PageJump(ui, palette, totalPages, onJump)
         }
         when {
             loading && works.isEmpty() -> Notice(ui, palette, "正在加载作品…")
@@ -4574,7 +4995,8 @@ private fun HistoryCard(
                         .clickable {
                             val rj = entry.sourceId()
                             val copied = copyToClipboard(rj)
-                            ui.toast(
+                            toastThrottled(
+                                ui,
                                 if (copied) "已复制 $rj" else "复制失败：剪贴板不可用",
                                 !copied,
                             )
@@ -4689,7 +5111,8 @@ private fun WorkCard(
                         .background(Color.Black.copy(alpha = 0.62f))
                         .clickable {
                             val copied = copyToClipboard(rj)
-                            ui.toast(
+                            toastThrottled(
+                                ui,
                                 if (copied) "已复制 $rj" else "复制失败：剪贴板不可用",
                                 !copied,
                             )
@@ -4700,6 +5123,23 @@ private fun WorkCard(
                         rj,
                         Modifier,
                         palette.sub().copy(color = Color.White, fontSize = 10.sp),
+                        currentComposer,
+                    )
+                }
+            }
+            // v23：封面右下角紧贴边缘显示发售日期（releaseDate 空则 createDate）。
+            val rawDate = work.releaseDate().ifBlank { work.createDate() }
+            val dateText = if (rawDate.length > 10) rawDate.take(10) else rawDate
+            if (dateText.isNotBlank()) {
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    ui.text(
+                        dateText,
+                        Modifier,
+                        palette.sub().copy(color = Color.White, fontSize = 9.sp),
                         currentComposer,
                     )
                 }
@@ -4725,6 +5165,18 @@ private fun WorkCard(
             1,
             currentComposer,
         )
+        // v24：声优行（社团与标签之间，多个用「 / 」连接，过长省略）。
+        val voiceNames = work.vas()
+        if (voiceNames.isNotEmpty()) {
+            ui.text(
+                voiceNames.joinToString(" / "),
+                Modifier.fillMaxWidth(),
+                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                1,
+                1,
+                currentComposer,
+            )
+        }
         val tags = work.tags()
         if (tags.isNotEmpty()) {
             ui.text(
@@ -4737,15 +5189,33 @@ private fun WorkCard(
             )
         }
         val badges = badgeText(work)
-        if (badges.isNotEmpty()) {
-            ui.text(
-                badges,
+        // v25（0.2.8）：分级/字幕标记行右侧显示音频总时长。
+        val durationText = durationLabel(ui.uiState()?.workDuration(work) ?: 0L)
+        if (badges.isNotEmpty() || durationText.isNotEmpty()) {
+            Row(
                 Modifier.fillMaxWidth(),
-                palette.sub().copy(color = Color(palette.accent().toULong())),
-                1,
-                1,
-                currentComposer,
-            )
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ui.text(
+                    badges,
+                    Modifier.weight(1f),
+                    palette.sub().copy(color = Color(palette.accent().toULong())),
+                    1,
+                    1,
+                    currentComposer,
+                )
+                if (durationText.isNotEmpty()) {
+                    ui.text(
+                        durationText,
+                        Modifier,
+                        palette.sub().copy(
+                            color = Color(palette.secondary().toULong()),
+                            fontSize = 11.sp,
+                        ),
+                        currentComposer,
+                    )
+                }
+            }
         }
         if (downloaded) {
             ui.text(
@@ -4810,29 +5280,11 @@ private fun CoverBox(
 // 详情（元信息 + task-11 目录树/全部文件 + 收藏标记 + 歌单 + 字幕）
 // ----------------------------------------------------------------------
 
-/** 标记进度选项（与 task-11 updateMarkStatus 白名单一致）。 */
-private val MARK_OPTIONS = listOf(
-    "marked" to "想听",
-    "listening" to "在听",
-    "listened" to "听过",
-    "replay" to "重听",
-    "postponed" to "搁置",
-)
-
 /** 系统歌单显示名映射（其它歌单保持原名）。 */
 private fun displayPlaylistName(name: String): String = when (name) {
     "__SYS_PLAYLIST_LIKED" -> "我喜欢的"
     "__SYS_PLAYLIST_MARKED" -> "我标记的"
     else -> name.ifBlank { "未命名歌单" }
-}
-
-private fun markLabel(progress: String?): String = when (progress) {
-    "marked" -> "想听"
-    "listening" -> "在听"
-    "listened" -> "听过"
-    "replay" -> "重听"
-    "postponed" -> "搁置"
-    else -> "未标记"
 }
 
 private fun fileIcon(file: AsmrService.FileEntry): String = when {
@@ -4880,7 +5332,6 @@ private fun DetailPanel(
     audioIndex: Int,
     onSelectAudio: (Int, AsmrAudioFile) -> Unit,
     onPlayAll: () -> Unit,
-    onPlaySelected: () -> Unit,
     onBack: () -> Unit,
     playing: Boolean,
     onStatus: (String) -> Unit,
@@ -4894,6 +5345,7 @@ private fun DetailPanel(
     onPreviewCover: (work: AsmrWork) -> Unit,
     onOpenCircle: (AsmrWork) -> Unit,
     onOpenVa: (String) -> Unit,
+    onOpenTag: (String) -> Unit,
     onUploadSubtitle: (SubtitleTarget) -> Unit,
     detailTopSignal: Int,
 ) {
@@ -4907,8 +5359,6 @@ private fun DetailPanel(
     var subtitlePickerOpen by remember(detail, audioIndex) { mutableStateOf(false) }
     var subtitleRevision by remember(detail, audioIndex) { mutableStateOf(0) }
     val workId = work?.id() ?: 0L
-    var markStatus by remember(workId) { mutableStateOf<String?>(null) }
-    var markBusy by remember(workId) { mutableStateOf(false) }
     var playlistOpen by remember(workId) { mutableStateOf(false) }
     var memberships by remember(workId) { mutableStateOf<List<AsmrService.Membership>>(emptyList()) }
     var memberLoading by remember(workId) { mutableStateOf(false) }
@@ -4917,23 +5367,11 @@ private fun DetailPanel(
     var actionRevision by remember(workId) { mutableStateOf(0) }
     var selectMode by remember(workId) { mutableStateOf(false) }
     var selectedKeys by remember(workId) { mutableStateOf<Set<String>>(emptySet()) }
+    // v25：收藏状态（浮层置顶项使用；取消收藏接口不可用，仅支持加入）。
+    var favoriteProgress by remember(workId) { mutableStateOf<String?>(null) }
+    var favoriteBusy by remember(workId) { mutableStateOf(false) }
     val marksAvailable = state.marksAvailable()
-    val membershipAvailable = state.playlistMembershipAvailable()
-
-    // 标记状态：登录且接口就绪时才读取（未登录显示引导）。
-    LaunchedEffect(workId, actionRevision, loggedIn) {
-        if (workId <= 0L || !loggedIn || !state.marksAvailable()) {
-            markStatus = null
-            return@LaunchedEffect
-        }
-        try {
-            markStatus = withContext(Dispatchers.IO) { state.markStatus(workId) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Throwable) {
-            markStatus = null
-        }
-    }
+    val favoriteRemovalAvailable = state.favoriteRemovalAvailable()
 
     // 歌单成员：打开选择面板时加载（task-11 workPlaylistStatus）。
     LaunchedEffect(playlistOpen, actionRevision, membershipRefresh, loggedIn) {
@@ -4957,6 +5395,21 @@ private fun DetailPanel(
         }
     }
 
+    // 收藏状态读取：登录且接口就绪时读取当前 progress。
+    LaunchedEffect(workId, loggedIn, marksAvailable) {
+        if (workId <= 0L || !loggedIn || !marksAvailable) {
+            favoriteProgress = null
+            return@LaunchedEffect
+        }
+        try {
+            favoriteProgress = withContext(Dispatchers.IO) { state.markStatus(workId) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            favoriteProgress = null
+        }
+    }
+
     val subtitle: SubtitleBridge.Result? = remember(detail, currentAudio, subtitleRevision) {
         if (detail == null || currentAudio == null) {
             null
@@ -4973,6 +5426,7 @@ private fun DetailPanel(
         scrollState.animateScrollTo(0)
     }
 
+    Box(Modifier.fillMaxSize()) {
     Column(
         Modifier.fillMaxSize().verticalScroll(scrollState)
             .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 96.dp),
@@ -5024,25 +5478,51 @@ private fun DetailPanel(
                     currentComposer,
                 )
                 val rj = (state.service()?.workSourceId(work) ?: "").ifBlank { work.sourceId() }
-                if (rj.isNotBlank()) {
-                    // v18：RJ 右侧增加 DLsite 超链接（点击用系统浏览器打开）。
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                val ageLabel = ageCategoryLabel(work.ageCategory(), work.nsfw())
+                // v25（0.2.8）：音频总时长显示在年龄/含字幕行右侧（FlowRow 窄窗自动换行）。
+                val detailDuration = durationLabel(state.workDuration(work))
+                if (rj.isNotBlank() || ageLabel.isNotBlank() || detailDuration.isNotEmpty()) {
+                    // v18：RJ 右侧增加 DLsite 超链接；v23：年龄分级徽标同排在 DLsite 右侧。
+                    // v24：窄窗自动换行 fallback，避免 RJ/DLsite/年龄/含字幕挤爆一行。
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ui.text(
-                            rj,
-                            Modifier.clip(palette.shape())
-                                .background(Color.Black.copy(alpha = 0.55f))
-                                .clickable {
-                                    val copied = copyToClipboard(rj)
-                                    onStatus(if (copied) "已复制 $rj" else "复制失败：剪贴板不可用")
-                                }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                            palette.sub().copy(color = Color.White, fontSize = 11.sp),
-                            currentComposer,
-                        )
-                        DlsiteLink(ui, palette, rj)
+                        if (rj.isNotBlank()) {
+                            ui.text(
+                                rj,
+                                Modifier.clip(palette.shape())
+                                    .background(Color.Black.copy(alpha = 0.55f))
+                                    .clickable {
+                                        val copied = copyToClipboard(rj)
+                                        onStatus(
+                                            if (copied) "已复制 $rj" else "复制失败：剪贴板不可用",
+                                        )
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                palette.sub().copy(color = Color.White, fontSize = 11.sp),
+                                currentComposer,
+                            )
+                            DlsiteLink(ui, palette, rj)
+                        }
+                        AgeBadge(ui, palette, ageLabel)
+                        // v24：含字幕徽标放在年龄徽标右边同一行。
+                        if (work.hasSubtitle()) {
+                            SubtitleBadge(ui, palette)
+                        }
+                        if (detailDuration.isNotEmpty()) {
+                            ui.text(
+                                detailDuration,
+                                Modifier,
+                                palette.sub().copy(
+                                    color = Color(palette.secondary().toULong()),
+                                    fontSize = 11.sp,
+                                ),
+                                currentComposer,
+                            )
+                        }
                     }
                 }
                 ui.text(
@@ -5077,14 +5557,26 @@ private fun DetailPanel(
                 }
                 val tags = work.tags()
                 if (tags.isNotEmpty()) {
-                    ui.text(
-                        "标签：" + tags.joinToString(" · "),
+                    // v25：标签改为可点击 chip（FlowRow 换行），点击进入标签关联搜索。
+                    FlowRow(
                         Modifier.fillMaxWidth(),
-                        palette.sub().copy(color = Color(palette.accent().toULong())),
-                        1,
-                        1,
-                        currentComposer,
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ui.text(
+                            "标签：",
+                            Modifier,
+                            palette.sub().copy(color = Color(palette.secondary().toULong())),
+                            currentComposer,
+                        )
+                        var tagIndex = 0
+                        while (tagIndex < tags.size) {
+                            val tag = tags[tagIndex]
+                            tagIndex++
+                            TagChip(ui, palette, tag) { onOpenTag(tag) }
+                        }
+                    }
                 }
                 val rating = if (work.rateAverage() > 0f) {
                     String.format("%.1f", work.rateAverage())
@@ -5092,27 +5584,19 @@ private fun DetailPanel(
                     "暂无"
                 }
                 ui.text(
-                    "评分：$rating · 收藏：${work.dlCount()} · 发售：${work.releaseDate()}",
+                    "评分：$rating · 销量：${countLabel(work.dlCount())}" +
+                        " · 价格：${priceLabel(work.price())}" +
+                        " · 发售：${work.releaseDate()}",
                     Modifier.fillMaxWidth(),
                     palette.sub().copy(color = Color(palette.secondary().toULong())),
-                    1,
+                    2,
                     1,
                     currentComposer,
                 )
-                val badges = badgeText(work)
-                if (badges.isNotEmpty()) {
-                    ui.text(
-                        badges,
-                        Modifier,
-                        palette.sub().copy(color = Color(palette.accent().toULong())),
-                        1,
-                        1,
-                        currentComposer,
-                    )
-                }
             }
         }
-        // v16：操作区（播放/下载/批量下载、收藏/标记、加入歌单）单独成块：
+        // v16：操作区（播放/下载/批量下载）单独成块：
+        // v25：顺序 播放全部 → 加入收藏/歌单 → 下载全部 → 批量下载 → 上传字幕。
         // 宽窗口放在右信息列下方；窄窗口整行移到「封面 + 信息」下方，填充封面下方区域。
         val actionBlock: @Composable (Modifier) -> Unit = { modifier ->
             Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -5130,9 +5614,9 @@ private fun DetailPanel(
                     ActionButton(
                         ui,
                         palette,
-                        "播放选中",
-                        enabled = detail != null && !playing && currentAudio != null,
-                        onClick = onPlaySelected,
+                        "加入收藏/歌单",
+                        enabled = workId > 0L,
+                        onClick = { playlistOpen = !playlistOpen },
                     )
                     val allEntries = remember(detail) {
                         if (detail == null) emptyList() else state.allFiles(detail)
@@ -5144,10 +5628,10 @@ private fun DetailPanel(
                         ui,
                         palette,
                         when {
-                            allEntries.isEmpty() -> "下载全部（0）"
+                            allEntries.isEmpty() -> "下载全部"
                             missingEntries.isEmpty() -> "已全部下载"
-                            missingEntries.size < allEntries.size -> "下载剩余（${missingEntries.size}）"
-                            else -> "下载全部（${allEntries.size}）"
+                            missingEntries.size < allEntries.size -> "下载剩余"
+                            else -> "下载全部"
                         },
                         enabled = missingEntries.isNotEmpty(),
                         onClick = { onDownloadAll(missingEntries) },
@@ -5188,7 +5672,7 @@ private fun DetailPanel(
                                 SubtitleTarget(
                                     workId = workId,
                                     sourceId = work.sourceId(),
-                                    workTitle = work.title(),
+                                    workTitle = work?.title() ?: "",
                                     audioTargets = audioTargets,
                                     preferredIndex = audioIndex,
                                 )
@@ -5197,98 +5681,17 @@ private fun DetailPanel(
                     )
                 }
 
-        MarkActionRow(
-            ui = ui,
-            palette = palette,
-            loggedIn = loggedIn,
-            available = marksAvailable,
-            current = markStatus,
-            busy = markBusy,
-            onLogin = onLogin,
-            onMark = { progress ->
-                if (!loggedIn) {
-                    onLogin()
-                } else if (!markBusy && workId > 0L) {
-                    markBusy = true
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) { state.updateMarkStatus(workId, progress) }
-                            markStatus = progress
-                            actionRevision += 1
-                            onStatus("已把「${work.title()}」标记为「${markLabel(progress)}」")
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Throwable) {
-                            onStatus("更新标记失败：" + state.describe(failure))
-                        } finally {
-                            markBusy = false
-                        }
-                    }
-                }
-            },
-            onOpenPlaylists = {
-                if (!loggedIn) {
-                    onLogin()
-                } else {
-                    playlistOpen = !playlistOpen
-                }
-            },
-        )
-        if (playlistOpen) {
-            PlaylistDialog(
-                ui = ui,
-                palette = palette,
-                workTitle = work.title(),
-                memberships = memberships,
-                loading = memberLoading,
-                error = memberError,
-                busy = memberBusy,
-                available = state.playlistsAvailable(),
-                loggedIn = loggedIn,
-                onLogin = onLogin,
-                onClose = { playlistOpen = false },
-                onCreatePlaylist = { onCreatePlaylistAndAdd(workId) },
-                onToggle = { membership ->
-                    if (!memberBusy && workId > 0L) {
-                        memberBusy = true
-                        scope.launch {
-                            try {
-                                val playlistId = membership.playlist().id()
-                                withContext(Dispatchers.IO) {
-                                    if (membership.contains()) {
-                                        state.removeWorkFromPlaylist(playlistId, workId)
-                                    } else {
-                                        state.addWorkToPlaylist(playlistId, workId)
-                                    }
-                                }
-                                actionRevision += 1
-                                onStatus(
-                                    if (membership.contains()) "已从歌单移出" else "已加入歌单",
-                                )
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Throwable) {
-                                onStatus("更新歌单失败：" + state.describe(failure))
-                            } finally {
-                                memberBusy = false
-                            }
-                        }
-                    }
-                },
-            )
-        }
-
             }
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // v16：左封面/右信息始终并排（信息区只放基础信息）；
-            // 操作区（播放/下载/批量下载、收藏/标记、加入歌单）按实测宽度摆两套位置：
+            // 操作区（播放/加入收藏歌单/下载/批量下载/上传字幕）按实测宽度摆两套位置：
             //  · 右列够最小可读宽度（440dp）：放在右信息列下方（内部 FlowRow 可自行换行）；
             //  · 更窄：整行移到「封面 + 信息」下方，填充封面下方区域。
             val coverWidth = (maxWidth * 0.34f).coerceIn(220.dp, 360.dp)
-            // 按 actionBlock 的实际最小可容纳宽度判断（内部按钮行/MarkActionRow 都是 FlowRow，可换行）：
-            // 单个不可拆分最宽项是「下载全部（N）/下载剩余（N）」按钮（约 120–140dp），
-            // 440dp 可让按钮 3+1 两行、收藏/标记 2 行左右且信息列仍可读；
+            // 按 actionBlock 的实际最小可容纳宽度判断（内部按钮行是 FlowRow，可换行）：
+            // 单个不可拆分最宽项是「加入收藏/歌单」按钮（约 120–140dp），
+            // 440dp 可让按钮 3+1 两行且信息列仍可读；
             // 右列够 440dp 就留在右列（更晚落到底部），不够才整行移到「封面 + 信息」下方。
             val rightColumnWidth = maxWidth - coverWidth - 16.dp
             val wide = rightColumnWidth >= 440.dp
@@ -5448,78 +5851,94 @@ private fun DetailPanel(
                     Notice(ui, palette, "该作品没有可显示的文件。")
                 }
     }
-}
-
-@Composable
-private fun MarkActionRow(
-    ui: NativeUi,
-    palette: NativeUi.Palette,
-    loggedIn: Boolean,
-    available: Boolean,
-    current: String?,
-    busy: Boolean,
-    onLogin: () -> Unit,
-    onMark: (String) -> Unit,
-    onOpenPlaylists: () -> Unit,
-) {
-    // v15.1：标记/加入歌单行在右侧信息列内自动换行，不再横跨整页或溢出到封面下方。
-    FlowRow(
-        Modifier.fillMaxWidth().clip(palette.shape())
-            .background(Color(palette.background().toULong()))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        itemVerticalAlignment = Alignment.CenterVertically,
-    ) {
-        ui.text(
-            "收藏/标记：" + markLabel(current),
-            Modifier,
-            palette.sub().copy(
-                color = Color(
-                    (if (current != null) palette.accent() else palette.secondary()).toULong()
-                )
-            ),
-            currentComposer,
-        )
-        when {
-            !loggedIn -> {
-                ui.text(
-                    "登录后可标记/加入歌单",
-                    Modifier,
-                    palette.sub().copy(color = Color(palette.secondary().toULong())),
-                    currentComposer,
-                )
-                ActionButton(ui, palette, "登录", primary = true, onClick = onLogin)
-            }
-            !available -> {
-                ui.text(
-                    "标记接口准备中：等待数据接口更新后再试",
-                    Modifier,
-                    palette.sub().copy(color = Color(palette.secondary().toULong())),
-                    currentComposer,
-                )
-            }
-            else -> {
-                for (option in MARK_OPTIONS) {
-                    ActionButton(
-                        ui,
-                        palette,
-                        option.second,
-                        enabled = !busy,
-                        primary = current == option.first,
-                        onClick = { onMark(option.first) },
-                    )
-                }
-            }
-        }
-        if (loggedIn) {
-            ActionButton(ui, palette, "加入歌单…", onClick = onOpenPlaylists)
+        // v25：「加入收藏/歌单」浮层（叠在详情上，打开/关闭不挤动下方布局）。
+        if (playlistOpen) {
+            PlaylistOverlay(
+                ui = ui,
+                palette = palette,
+                workTitle = work?.title() ?: "",
+                memberships = memberships,
+                loading = memberLoading,
+                error = memberError,
+                busy = memberBusy,
+                available = state.playlistsAvailable(),
+                loggedIn = loggedIn,
+                marksAvailable = marksAvailable,
+                favoriteRemovalAvailable = favoriteRemovalAvailable,
+                favoriteProgress = favoriteProgress,
+                favoriteBusy = favoriteBusy,
+                onLogin = onLogin,
+                onFavorite = {
+                    if (!loggedIn) {
+                        onLogin()
+                    } else if (marksAvailable && !favoriteBusy && workId > 0L) {
+                        val removing = favoriteProgress == "marked"
+                        if (!removing || favoriteRemovalAvailable) {
+                            favoriteBusy = true
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        if (removing) {
+                                            state.deleteReview(workId)
+                                        } else {
+                                            state.updateMarkStatus(workId, "marked")
+                                        }
+                                    }
+                                    favoriteProgress = if (removing) null else "marked"
+                                    actionRevision += 1
+                                    val message = if (removing) "已取消收藏" else "已加入收藏"
+                                    onStatus(message)
+                                    toastThrottled(ui, message, false)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Throwable) {
+                                    val prefix = if (removing) "取消收藏失败：" else "加入收藏失败："
+                                    val message = prefix + state.describe(failure)
+                                    onStatus(message)
+                                    toastThrottled(ui, message, true)
+                                } finally {
+                                    favoriteBusy = false
+                                }
+                            }
+                        }
+                    }
+                },
+                onClose = { playlistOpen = false },
+                onCreatePlaylist = { onCreatePlaylistAndAdd(workId) },
+                onToggle = { membership ->
+                    if (!memberBusy && workId > 0L) {
+                        memberBusy = true
+                        scope.launch {
+                            try {
+                                val playlistId = membership.playlist().id()
+                                withContext(Dispatchers.IO) {
+                                    if (membership.contains()) {
+                                        state.removeWorkFromPlaylist(playlistId, workId)
+                                    } else {
+                                        state.addWorkToPlaylist(playlistId, workId)
+                                    }
+                                }
+                                actionRevision += 1
+                                onStatus(
+                                    if (membership.contains()) "已从歌单移出" else "已加入歌单",
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Throwable) {
+                                onStatus("更新歌单失败：" + state.describe(failure))
+                            } finally {
+                                memberBusy = false
+                            }
+                        }
+                    }
+                },
+            )
         }
     }
 }
 
 @Composable
-private fun PlaylistDialog(
+private fun PlaylistOverlay(
     ui: NativeUi,
     palette: NativeUi.Palette,
     workTitle: String,
@@ -5529,90 +5948,178 @@ private fun PlaylistDialog(
     busy: Boolean,
     available: Boolean,
     loggedIn: Boolean,
+    marksAvailable: Boolean,
+    favoriteRemovalAvailable: Boolean,
+    favoriteProgress: String?,
+    favoriteBusy: Boolean,
     onLogin: () -> Unit,
+    onFavorite: () -> Unit,
     onClose: () -> Unit,
     onCreatePlaylist: () -> Unit,
     onToggle: (AsmrService.Membership) -> Unit,
 ) {
-    Column(
-        Modifier.fillMaxWidth().clip(palette.shape())
-            .background(Color(palette.pageBackground().toULong()))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            ui.text(
-                "加入歌单 · " + workTitle,
-                Modifier.weight(1f),
-                palette.main().copy(
-                    color = Color(palette.text().toULong()),
-                    fontWeight = FontWeight.Medium,
-                ),
-                1,
-                1,
-                currentComposer,
-            )
-            ActionButton(ui, palette, "新建歌单", primary = true, onClick = onCreatePlaylist)
-            ActionButton(ui, palette, "关闭", onClick = onClose)
-        }
-        ui.text(
-            "勾选 = 已在歌单（点击移出）；未勾选 = 点击加入。系统歌单显示为「我喜欢的」「我标记的」。",
-            Modifier.fillMaxWidth(),
-            palette.sub().copy(color = Color(palette.secondary().toULong())),
-            2,
-            1,
-            currentComposer,
-        )
-        when {
-            !loggedIn -> {
-                ui.text(
-                    "请先登录 ASMR.ONE。",
-                    Modifier,
-                    palette.sub().copy(color = Color(palette.secondary().toULong())),
-                    currentComposer,
-                )
-                ActionButton(ui, palette, "登录", primary = true, onClick = onLogin)
-            }
-            !available -> Notice(ui, palette, "歌单成员功能准备中：等待数据接口更新后再试。")
-            loading -> Notice(ui, palette, "正在加载歌单…")
-            error != null -> Notice(ui, palette, error)
-            memberships.isEmpty() -> Notice(ui, palette, "没有可管理的歌单（可先到「歌单」Tab 查看）。")
-            else -> {
-                for (membership in memberships) {
-                    val name = displayPlaylistName(membership.playlist().name())
+    val favoriteText = favoriteRowLabel(
+        loggedIn, marksAvailable, favoriteProgress, favoriteBusy,
+    )
+    val favoriteHint = when {
+        !loggedIn -> "点击登录"
+        !marksAvailable -> "暂不可用"
+        favoriteBusy -> ""
+        favoriteProgress == "marked" ->
+            if (favoriteRemovalAvailable) "点击取消收藏" else "当前接口不支持取消收藏"
+        else -> "点击加入收藏"
+    }
+    val favoriteEnabled = favoriteRowEnabled(
+        loggedIn, marksAvailable, favoriteProgress, favoriteBusy,
+        favoriteRemovalAvailable,
+    )
+    // v25：浮层叠在详情内容上，不参与下方布局；遮罩点击关闭，卡片内点击不穿透。
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val cardWidth = if (maxWidth < 560.dp) maxWidth * 0.92f else 520.dp
+        val cardMaxHeight = maxHeight * 0.68f
+        Box(
+            Modifier.fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable { onClose() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                Modifier.width(cardWidth).heightIn(max = cardMaxHeight)
+                    .clip(palette.shape())
+                    .background(Color(palette.pageBackground().toULong()))
+                    .clickable { }
+                    .padding(14.dp),
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ui.text(
+                            "收藏与歌单 · " + workTitle,
+                            Modifier.weight(1f),
+                            palette.main().copy(
+                                color = Color(palette.text().toULong()),
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            1,
+                            1,
+                            currentComposer,
+                        )
+                        ActionButton(
+                            ui,
+                            palette,
+                            "新建歌单",
+                            primary = true,
+                            onClick = onCreatePlaylist,
+                        )
+                        ActionButton(ui, palette, "关闭", onClick = onClose)
+                    }
+                    // 收藏置顶项
                     Row(
                         Modifier.fillMaxWidth().clip(palette.shape())
                             .background(
-                                if (membership.contains()) {
-                                    Color(palette.accent().toULong()).copy(alpha = 0.14f)
-                                } else {
-                                    Color.Transparent
-                                }
+                                Color(palette.accent().toULong()).copy(alpha = 0.10f)
                             )
-                            .clickable(enabled = !busy) { onToggle(membership) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .clickable(enabled = favoriteEnabled) { onFavorite() }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        // 勾选框与下方歌单条目一致：✔ = 已收藏（点击取消），○ = 未收藏（点击加入）。
                         ui.text(
-                            if (membership.contains()) "✓" else "○",
+                            if (favoriteProgress == "marked") "✓" else "○",
                             Modifier.width(24.dp),
                             palette.sub().copy(color = Color(palette.accent().toULong())),
                             currentComposer,
                         )
                         ui.text(
-                            name,
+                            favoriteText,
                             Modifier.weight(1f),
-                            palette.main().copy(color = Color(palette.text().toULong())),
-                            1,
-                            1,
+                            palette.main().copy(
+                                color = if (favoriteProgress == "marked") {
+                                    Color(palette.accent().toULong())
+                                } else {
+                                    Color(palette.text().toULong())
+                                },
+                                fontWeight = FontWeight.Medium,
+                            ),
                             currentComposer,
                         )
                         ui.text(
-                            if (membership.contains()) "已在歌单 · 点击移出" else "点击加入",
+                            favoriteHint,
                             Modifier,
                             palette.sub().copy(color = Color(palette.secondary().toULong())),
                             currentComposer,
                         )
+                    }
+                    // 分隔线：收藏行 → 歌单列表
+                    Box(
+                        Modifier.fillMaxWidth().height(1.dp)
+                            .background(
+                                Color(palette.secondary().toULong()).copy(alpha = 0.35f)
+                            ),
+                    )
+                    when {
+                        !loggedIn -> {
+                            ui.text(
+                                "请先登录 ASMR.ONE。",
+                                Modifier,
+                                palette.sub().copy(color = Color(palette.secondary().toULong())),
+                                currentComposer,
+                            )
+                            ActionButton(ui, palette, "登录", primary = true, onClick = onLogin)
+                        }
+                        !available ->
+                            Notice(ui, palette, "歌单成员功能准备中：等待数据接口更新后再试。")
+                        loading -> Notice(ui, palette, "正在加载歌单…")
+                        error != null -> Notice(ui, palette, error)
+                        memberships.isEmpty() ->
+                            Notice(ui, palette, "没有可管理的歌单（可先到「歌单」Tab 查看）。")
+                        else -> {
+                            for (membership in memberships) {
+                                val name = displayPlaylistName(membership.playlist().name())
+                                Row(
+                                    Modifier.fillMaxWidth().clip(palette.shape())
+                                        .background(
+                                            if (membership.contains()) {
+                                                Color(palette.accent().toULong()).copy(alpha = 0.14f)
+                                            } else {
+                                                Color.Transparent
+                                            }
+                                        )
+                                        .clickable(enabled = !busy) { onToggle(membership) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    ui.text(
+                                        if (membership.contains()) "✓" else "○",
+                                        Modifier.width(24.dp),
+                                        palette.sub().copy(
+                                            color = Color(palette.accent().toULong()),
+                                        ),
+                                        currentComposer,
+                                    )
+                                    ui.text(
+                                        name,
+                                        Modifier.weight(1f),
+                                        palette.main().copy(
+                                            color = Color(palette.text().toULong()),
+                                        ),
+                                        1,
+                                        1,
+                                        currentComposer,
+                                    )
+                                    ui.text(
+                                        if (membership.contains()) "已在歌单 · 点击移出" else "点击加入",
+                                        Modifier,
+                                        palette.sub().copy(
+                                            color = Color(palette.secondary().toULong()),
+                                        ),
+                                        currentComposer,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6424,7 +6931,9 @@ private fun copyToClipboard(text: String): Boolean {
 }
 private fun badgeText(work: AsmrWork): String {
     val parts = ArrayList<String>(2)
-    if (work.nsfw()) parts.add("R18")
+    // v24：卡片年龄徽标按年龄分级显示（R18 / 全年龄 / R15 等，见 ageCategoryLabel）。
+    val age = ageCategoryLabel(work.ageCategory(), work.nsfw())
+    if (age.isNotBlank()) parts.add(age)
     if (work.hasSubtitle()) parts.add("含字幕")
     return parts.joinToString(" · ")
 }
@@ -6893,6 +7402,7 @@ private fun LocalDetailPanel(
     onPreviewImages: (List<AsmrLocalStore.LocalFile>, Int) -> Unit,
     onUploadSubtitle: (SubtitleTarget) -> Unit,
     onOpenOnline: (AsmrLocalStore.LocalWork) -> Unit,
+    onOpenTag: (String) -> Unit,
     onReveal: (AsmrLocalStore.LocalWork) -> Unit,
     onStatus: (String) -> Unit,
 ) {
@@ -6958,7 +7468,7 @@ private fun LocalDetailPanel(
                         SubtitleTarget(
                             workId = work.workId(),
                             sourceId = rj,
-                            workTitle = work.title(),
+                            workTitle = work?.title() ?: "",
                             audioTargets = audioTargets,
                             preferredIndex = selectedAudioIndex,
                         )
@@ -6993,10 +7503,11 @@ private fun LocalDetailPanel(
                     palette.sub().copy(color = Color(palette.secondary().toULong())),
                     currentComposer,
                 )
-                // v18：RJ + DLsite 超链接。
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                // v18：RJ + DLsite 超链接；v23：年龄分级徽标同排在最右；v24 窄窗自动换行。
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     ui.text(
                         "RJ：" + (if (rj.isBlank()) "未知" else rj),
@@ -7007,17 +7518,57 @@ private fun LocalDetailPanel(
                     if (rj.isNotBlank()) {
                         DlsiteLink(ui, palette, rj)
                     }
+                    AgeBadge(
+                        ui,
+                        palette,
+                        ageCategoryLabel(work.ageCategory(), work.nsfw()),
+                    )
+                    // v25（0.2.8）：本地详情同样在年龄/字幕行右侧显示总时长（旧数据无 duration 不显示）。
+                    val localDuration = durationLabel(work.duration())
+                    if (localDuration.isNotEmpty()) {
+                        ui.text(
+                            localDuration,
+                            Modifier,
+                            palette.sub().copy(
+                                color = Color(palette.secondary().toULong()),
+                                fontSize = 11.sp,
+                            ),
+                            currentComposer,
+                        )
+                    }
                 }
                 if (work.tags().isNotEmpty()) {
-                    ui.text(
-                        "标签：" + work.tags().joinToString(" · "),
+                    val localTags = work.tags()
+                    // v25：本地详情标签同样可点击，进入在线标签关联搜索。
+                    FlowRow(
                         Modifier.fillMaxWidth(),
-                        palette.sub().copy(color = Color(palette.accent().toULong())),
-                        2,
-                        1,
-                        currentComposer,
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        ui.text(
+                            "标签：",
+                            Modifier,
+                            palette.sub().copy(color = Color(palette.secondary().toULong())),
+                            currentComposer,
+                        )
+                        var tagIndex = 0
+                        while (tagIndex < localTags.size) {
+                            val tag = localTags[tagIndex]
+                            tagIndex++
+                            TagChip(ui, palette, tag) { onOpenTag(tag) }
+                        }
+                    }
                 }
+                // v23：下载元数据里保存的销量 / 价格（旧下载缺失时显示 0 / 未知）。
+                ui.text(
+                    "销量：${countLabel(work.dlCount())} · 价格：${priceLabel(work.price())}",
+                    Modifier.fillMaxWidth(),
+                    palette.sub().copy(color = Color(palette.secondary().toULong())),
+                    1,
+                    1,
+                    currentComposer,
+                )
                 ui.text(
                     "目录：" + (work.dir()?.toString() ?: ""),
                     Modifier.fillMaxWidth(),

@@ -97,6 +97,9 @@ public final class AsmrApi implements AutoCloseable {
     /** fetchBytes 瞬态错误重试 1 次前的短 backoff。 */
     private static final long FETCH_BYTES_RETRY_DELAY_MS = 250L;
 
+    /** 公共 JSON 请求层（列表/收藏/歌单等 GET）瞬态失败重试间隔：最多重试 1 次。 */
+    private static final long JSON_RETRY_DELAY_MS = 300L;
+
     /** Windows 系统代理设置的注册表位置（HKCU 下 Internet Settings）。 */
     private static final String WINDOWS_INTERNET_SETTINGS_KEY =
             "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
@@ -508,15 +511,40 @@ public final class AsmrApi implements AutoCloseable {
      *
      * <p>需要登录 token（匿名实测 401）。401/403 会转换成中文“需要登录”的
      * {@link AsmrException}，并保留状态码。</p>
+     *
+     * <p>等价于 {@code review(page, pageSize, null, null, false)}（默认 updated_at desc、不筛选字幕）。</p>
      */
     public AsmrPage<AsmrWork> review(int page, int pageSize) throws IOException {
+        return review(page, pageSize, null, null, false);
+    }
+
+    /**
+     * 收藏（review）列表 + 排序 / 仅字幕筛选（v22）。
+     *
+     * <p>端点不变：{@code GET /review?page=&pageSize=&order=&sort=[&subtitle=1]}。</p>
+     * <ul>
+     *   <li>{@code order} 空白 → {@code updated_at}；{@code sort} 空白 → {@code desc}；</li>
+     *   <li>{@code subtitleOnly=true} → 附加 {@code subtitle=1}；{@code false} 不发送
+     *       {@code subtitle}（保持旧请求形状，服务端默认返回全部）；</li>
+     *   <li>参数均做 URL 编码；分页字段由 {@link #parseWorksResponse} 统一解析
+     *       （{@code pagination.currentPage/pageSize/totalCount}，totalCount 缺失为 -1）。</li>
+     * </ul>
+     * 需要登录 token（匿名实测 401）。
+     */
+    public AsmrPage<AsmrWork> review(int page, int pageSize, String order, String sort, boolean subtitleOnly)
+            throws IOException {
         ensureOpen();
         int safePage = Math.max(1, page);
         int safeSize = clampPageSize(pageSize);
-        String path = "/review?page=" + safePage
-                + "&pageSize=" + safeSize
-                + "&order=updated_at&sort=desc";
-        return parseWorksResponse(executeLoginRequired(path, "GET", null, "收藏列表"), safePage, safeSize, "收藏列表");
+        String safeOrder = isBlank(order) ? "updated_at" : order.trim();
+        String safeSort = isBlank(sort) ? "desc" : sort.trim();
+        StringBuilder path = new StringBuilder("/review?page=").append(safePage)
+                .append("&pageSize=").append(safeSize)
+                .append("&order=").append(percentEncode(safeOrder))
+                .append("&sort=").append(percentEncode(safeSort));
+        if (subtitleOnly) path.append("&subtitle=1");
+        return parseWorksResponse(executeLoginRequired(path.toString(), "GET", null, "收藏列表"),
+                safePage, safeSize, "收藏列表");
     }
 
     /**
@@ -557,9 +585,27 @@ public final class AsmrApi implements AutoCloseable {
      * {@code id: Invalid value}；合法 UUID 匿名返回 401，错误 token 返回 401
      * {@code jwt malformed}）。因此这里用 {@code String} 而不是数字。</p>
      *
+     * <p>等价于 {@code playlistWorks(playlistId, page, pageSize, null, null, false)}（不附加额外参数）。</p>
+     *
      * <p>需要登录 token；401/403 会转换成中文“需要登录”的 {@link AsmrException}。</p>
      */
     public AsmrPage<AsmrWork> playlistWorks(String playlistId, int page, int pageSize) throws IOException {
+        return playlistWorks(playlistId, page, pageSize, null, null, false);
+    }
+
+    /**
+     * 歌单内作品 + 可选排序 / 仅字幕（v22）：路径不变，按需附加 query：
+     * {@code &order=&sort=&subtitle=1}。
+     *
+     * <p>由于匿名访问该端点只得到 401，无法实测服务端是否接受/生效 order/sort/subtitle，
+     * 因此这里<b>不注入默认值</b>：{@code order}/{@code sort} 空白就不发送（走服务端默认），
+     * {@code subtitleOnly=false} 也不发送 subtitle；需要时由调用方显式传入所需参数。
+     * 若服务端忽略这些参数，UI 需在客户端做排序/字幕过滤兜底。</p>
+     *
+     * <p>分页字段由 {@link #parseWorksResponse} 统一解析（totalCount 缺失为 -1，不会用当页条数冒充）。</p>
+     */
+    public AsmrPage<AsmrWork> playlistWorks(String playlistId, int page, int pageSize,
+                                            String order, String sort, boolean subtitleOnly) throws IOException {
         ensureOpen();
         String id = playlistId == null ? "" : playlistId.trim();
         if (id.isEmpty()) {
@@ -567,10 +613,14 @@ public final class AsmrApi implements AutoCloseable {
         }
         int safePage = Math.max(1, page);
         int safeSize = clampPageSize(pageSize);
-        String path = "/playlist/get-playlist-works?id=" + percentEncode(id)
-                + "&page=" + safePage
-                + "&pageSize=" + safeSize;
-        return parseWorksResponse(executeLoginRequired(path, "GET", null, "歌单作品"), safePage, safeSize, "歌单作品");
+        StringBuilder path = new StringBuilder("/playlist/get-playlist-works?id=").append(percentEncode(id))
+                .append("&page=").append(safePage)
+                .append("&pageSize=").append(safeSize);
+        if (!isBlank(order)) path.append("&order=").append(percentEncode(order.trim()));
+        if (!isBlank(sort)) path.append("&sort=").append(percentEncode(sort.trim()));
+        if (subtitleOnly) path.append("&subtitle=1");
+        return parseWorksResponse(executeLoginRequired(path.toString(), "GET", null, "歌单作品"),
+                safePage, safeSize, "歌单作品");
     }
 
     /**
@@ -657,6 +707,37 @@ public final class AsmrApi implements AutoCloseable {
         String body = "{\"work_id\":" + workId + ",\"progress\":\"" + safeProgress + "\"}";
         byte[] payload = body.getBytes(StandardCharsets.UTF_8);
         executeLoginRequired("/review", "PUT", payload, "标记状态");
+    }
+
+    /**
+     * 取消收藏（v26，0.2.9 修正端点）：{@code DELETE /review?work_id=<id>}，带 Authorization。
+     *
+     * <p><b>官方 Web 前端依据</b>（asmr.one {@code app.c5f7e7ac.js}）：
+     * 删除标记/取消收藏调用 {@code delete("/api/review", {params:{work_id: e}})}，即
+     * <b>query 参数</b> {@code /api/review?work_id=<id>}；添加/更新标记才是
+     * {@code PUT /api/review} body {@code {work_id, rating, review_text, progress}}。</p>
+     *
+     * <p>实测：匿名 {@code DELETE /api/review?work_id=1509597} → 401
+     * {@code No authorization token was found}（路由存在、需要登录）；
+     * 旧写法 {@code DELETE /api/review/1509597} → 404 {@code Cannot DELETE ...}，
+     * 故客户端固定使用 query 形式。</p>
+     *
+     * <ul>
+     *   <li>HTTP 200/2xx 视为成功（不解析响应体）；</li>
+     *   <li>401/403 → 既有中文「需要登录」的 {@link AsmrException}（保留状态码）；</li>
+     *   <li>404/5xx 等按现有错误映射抛 {@link AsmrException}；</li>
+     *   <li>DELETE 不属于 GET，公共 JSON 层不会自动重试（避免重复删除）。</li>
+     * </ul>
+     *
+     * @param workId 作品数字 ID
+     * @throws IllegalArgumentException workId 非法
+     * @throws AsmrException 未登录或服务端错误
+     */
+    public void deleteReview(long workId) throws IOException {
+        ensureOpen();
+        if (workId <= 0) throw new IllegalArgumentException("无效的作品 ID: " + workId);
+        // 官方 Web 前端：DELETE /api/review?work_id=<id>（query，不是路径段）。
+        executeLoginRequired("/review?work_id=" + workId, "DELETE", null, "收藏");
     }
 
     /**
@@ -1776,14 +1857,35 @@ public final class AsmrApi implements AutoCloseable {
     }
 
     /**
-     * 域名感知的 API 请求（v5）。
+     * 域名感知的 API 请求（v5，v25 增加公共层瞬态重试）。
      *
-     * <p>auto 模式下先按优先级探测/使用缓存域；请求本身遇到网络失败或 5xx 时切到下一个域
-     * 重试（最多候选数 - 1 次）。非 auto（显式域名/custom base）只请求一次。</p>
+     * <p>v25：对 <b>GET</b> 类 JSON 请求（works/search/popular/review/playlistWorks 等）在
+     * {@link #executeApiRound} 失败后，若属于瞬态错误（SSL/握手中断、超时、连接 reset/EOF、5xx）
+     * 则间隔 {@link #JSON_RETRY_DELAY_MS} 再请求 <b>1 次</b>（仅当前 endpoint，不再整轮切域）。
+     * 4xx / 响应过大 / JSON 解析错误不重试；非 GET（POST/PUT，如登录、标记、创建歌单）不重试，
+     * 避免副作用请求被重复执行。</p>
+     *
+     * <p>实际最大尝试次数：固定域名 GET = 2 次；auto 模式 = 候选数（首次整轮，最多 4）+ 1 次；
+     * detail 有自己的 3 次 + 候选域回退（不走本方法），fetchBytes 有自身 1 次重试，均不叠加。</p>
      */
     private byte[] executeApi(String pathAndQuery, String method, byte[] payload, boolean expectJson, int limit)
             throws IOException {
         ensureOpen();
+        try {
+            return executeApiRound(pathAndQuery, method, payload, expectJson, limit);
+        } catch (AsmrException failure) {
+            if (!"GET".equalsIgnoreCase(method) || !isTransientFailure(failure)) throw failure;
+            sleepQuietly(JSON_RETRY_DELAY_MS);
+            // 只重试 1 次，且只请求当前 endpoint（避免 auto 模式再跑一整轮候选域）。
+            ensureDomainReady();
+            ApiEndpoint target = endpoint;
+            return execute(URI.create(target.baseUrl() + pathAndQuery), method, payload, expectJson, limit);
+        }
+    }
+
+    /** 一次完整的域名感知请求（auto 模式按候选域故障切换），不含公共层重试。 */
+    private byte[] executeApiRound(String pathAndQuery, String method, byte[] payload, boolean expectJson, int limit)
+            throws IOException {
         int maxAttempts = autoDomain ? Math.max(1, domainCandidates.size()) : 1;
         AsmrException failure = null;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1919,8 +2021,10 @@ public final class AsmrApi implements AutoCloseable {
         int pageSize = requestedSize;
         long totalCount = -1L;
         if (pagination != null) {
-            page = AsmrJson.intValue(AsmrJson.firstString(pagination, "currentPage", "current_page", "page"), requestedPage);
-            pageSize = AsmrJson.intValue(AsmrJson.firstString(pagination, "pageSize", "page_size"), requestedSize);
+            // 服务端 pagination 字段是 JSON 数字，必须按 Object 读（旧实现按字符串读会把数字
+            // 当成缺失而回退请求值，导致以请求的 pageSize 覆盖服务端返回的实际 pageSize）。
+            page = AsmrJson.intValue(firstNonNull(pagination, "currentPage", "current_page", "page"), requestedPage);
+            pageSize = AsmrJson.intValue(firstNonNull(pagination, "pageSize", "page_size"), requestedSize);
             totalCount = AsmrJson.longValue(firstNonNull(pagination, "totalCount", "total_count", "total"), -1L);
             if (page <= 0) page = requestedPage;
             if (pageSize <= 0) pageSize = requestedSize;
@@ -1967,7 +2071,13 @@ public final class AsmrApi implements AutoCloseable {
                 nullToEmpty(AsmrJson.firstString(map, "source_id", "sourceId")),
                 nullToEmpty(AsmrJson.firstString(map, "source_type", "sourceType")),
                 circleId,
-                voiceActors);
+                voiceActors,
+                // v23：price 兼容数字 / 数字字符串（longValue 均支持），缺失 -1；
+                // age_category_string 缺失为空串（detail 合成元数据也走旧构造器默认值）。
+                AsmrJson.longValue(map.get("price"), -1L),
+                nullToEmpty(AsmrJson.firstString(map, "age_category_string", "ageCategory")),
+                // v26：duration 为音频总时长（秒），兼容数字 / 数字字符串，缺失 -1。
+                AsmrJson.longValue(map.get("duration"), -1L));
     }
 
     private static List<String> parseTags(Object rawTags) {

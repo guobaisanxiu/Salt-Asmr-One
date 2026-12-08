@@ -18,7 +18,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $pluginId = 'io.github.saltasmr.asmrone'
 $pluginName = 'Salt ASMR One'
-$pluginVersion = '0.2.7'
+$pluginVersion = '0.2.8'
 $mainClass = 'io.github.saltasmr.plugin.AsmrPlugin'
 
 function Resolve-SaltHome {
