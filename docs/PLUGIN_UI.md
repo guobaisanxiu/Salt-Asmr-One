@@ -104,7 +104,7 @@
 `AsmrWindow` 用于离线预览与界面开发，不参与插件装配。
 
 ```powershell
-$root = 'D:\DSH\新建文件夹\Salt-Asmr-One'
+$root = 'D:\dsh-Salt-Asmr-One'
 & "$root\.tools\jdk\jdk-25.0.5.1+2\bin\java.exe" `
   -Djava.awt.headless=false -Dasmr.preview.autoCloseMs=20000 `
   -classpath "$root\build\classes" io.github.saltasmr.ui.AsmrWindow

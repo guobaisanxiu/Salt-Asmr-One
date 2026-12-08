@@ -19,7 +19,7 @@
 ## 构建
 
 ```
-cd D:\DSH\新建文件夹\Salt-Asmr-One
+cd D:\dsh-Salt-Asmr-One
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 

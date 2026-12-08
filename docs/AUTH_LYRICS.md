@@ -405,9 +405,9 @@ public void cacheDetail(AsmrWorkDetail detail);
 运行方式（独立目录，与并行构建的 `build/classes` 隔离）：
 
 ```powershell
-$jdk = 'D:\DSH\新建文件夹\Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2'
+$jdk = 'D:\dsh-Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2'
 $hostPkg = 'C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll'
-$root = 'D:\DSH\新建文件夹\Salt-Asmr-One'
+$root = 'D:\dsh-Salt-Asmr-One'
 # 1) 主代码 -> build\test-classes-auth\main-classes（并把 src/main/resources 复制进去）
 # 2) 测试 -> build\test-classes-auth\test-classes，classpath 含 main-classes + 宿主归档
 & "$jdk\bin\java.exe" -Dfile.encoding=UTF-8 -cp "build\test-classes-auth\test-classes;build\test-classes-auth\main-classes;$hostPkg" io.github.saltasmr.test.LyricsManualSelectionContractTest

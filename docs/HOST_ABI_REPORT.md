@@ -445,7 +445,7 @@ SaltPlayer -> 本机 LoopbackRangeServer(127.0.0.1) -> 上游 CDN
 ### 7.1 构建
 
 ```powershell
-cd D:\DSH\新建文件夹\Salt-Asmr-One
+cd D:\dsh-Salt-Asmr-One
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
@@ -457,9 +457,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ### 7.2 HostAbiProbe
 
 ```powershell
-cd D:\DSH\新建文件夹\Salt-Asmr-One
-& "D:\DSH\新建文件夹\Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2\bin\javac.exe" --release 25 -encoding UTF-8 -proc:none -cp "build\classes;C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll" -d build\test-classes src\test\java\io\github\saltasmr\test\HostAbiProbe.java
-& "D:\DSH\新建文件夹\Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2\bin\java.exe" -cp "build\test-classes;build\classes;C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll" io.github.saltasmr.test.HostAbiProbe
+cd D:\dsh-Salt-Asmr-One
+& "D:\dsh-Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2\bin\javac.exe" --release 25 -encoding UTF-8 -proc:none -cp "build\classes;C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll" -d build\test-classes src\test\java\io\github\saltasmr\test\HostAbiProbe.java
+& "D:\dsh-Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2\bin\java.exe" -cp "build\test-classes;build\classes;C:\Program Files (x86)\Steam\steamapps\common\Salt Player for Windows\app\ffmpeg-x64.dll" io.github.saltasmr.test.HostAbiProbe
 ```
 
 0.2.8 结果：build exit 0；HostAbiProbe 157 / 0；verify PASS 1642 / FAIL 0。探针分组：
@@ -550,7 +550,7 @@ cd D:\DSH\新建文件夹\Salt-Asmr-One
 ## 附录：验证环境
 
 - OS：Windows（本机 Steam 安装）
-- JDK 25：`D:\DSH\新建文件夹\Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2`（Eclipse Adoptium 25.0.5.1）
+- JDK 25：`D:\dsh-Salt-Asmr-One\.tools\jdk\jdk-25.0.5.1+2`（Eclipse Adoptium 25.0.5.1）
 - 宿主运行时：`...\Salt Player for Windows\runtime`，release 声明
   `java.base java.desktop java.logging java.xml ...`（主代码未依赖额外模块）
 - 测试临时目录：`build/probe-tmp`（通过 `saltasmr.tmpdir` 注入，测试结束删除）；
