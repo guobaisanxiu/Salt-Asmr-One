@@ -19,10 +19,10 @@ import java.util.function.Function;
  * <p>不是方法 Hook，也不启动第二套 Compose 运行时：宿主在导航内容 lambda 的单例里保存了一个
  * {@code ComposableLambdaImpl}，这里只替换它的 {@code _block} 字段，并在停用时恢复。</p>
  *
- * <p>宿主入口（Salt Player 1.20.0 Windows/Steam，已经过指纹校验）：</p>
+ * <p>宿主入口（Salt Player 1.21.0 Windows/Steam，已经过指纹校验）：</p>
  * <ul>
  *   <li>单例类 {@code com.xuncorp.voxzen.ui.navigation.ComposableSingletons$AppNavigation_desktopKt}</li>
- *   <li>页面 lambda getter {@code getLambda$-2079794870$Voxzen_composeApp}（ModConfigContent 路由的入口）</li>
+ *   <li>页面 lambda getter {@code getLambda$-853549079$Voxzen_composeApp}（ModConfigContent 路由的入口）</li>
  *   <li>{@code androidx.compose.runtime.internal.ComposableLambdaImpl#_block} 与 {@code update(Object)}</li>
  * </ul>
  *
@@ -34,7 +34,7 @@ public final class PageContentBinding implements AutoCloseable {
     public static final String SINGLETON =
             "com.xuncorp.voxzen.ui.navigation.ComposableSingletons$AppNavigation_desktopKt";
     /** 该单例里 ModConfigContent 页面 lambda 的 getter。 */
-    public static final String GETTER = "getLambda$-2079794870$Voxzen_composeApp";
+    public static final String GETTER = "getLambda$-853549079$Voxzen_composeApp";
     /** 宿主 Compose lambda 实现类。 */
     public static final String LAMBDA = "androidx.compose.runtime.internal.ComposableLambdaImpl";
 

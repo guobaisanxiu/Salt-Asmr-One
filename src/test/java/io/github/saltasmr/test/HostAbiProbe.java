@@ -1,7 +1,7 @@
 /*
  * Salt ASMR One - host integration probe.
  *
- * Verifies the frozen Salt 1.20.0 host ABI against the real host class archive and exercises the
+ * Verifies the frozen Salt 1.21.0 host ABI against the real host class archive and exercises the
  * private loopback range transport against a controlled local fixture upstream. This is a plain
  * main program, not a unit-test framework dependency, because the plugin must not add libraries.
  */
@@ -64,7 +64,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 public final class HostAbiProbe {
-    private static final String PROFILE = "host-profiles/windows-steam-1.20.0.properties";
+    private static final String PROFILE = "host-profiles/windows-steam-1.21.0.properties";
     private static final String ARCHIVE = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Salt Player"
             + " for Windows\\app\\ffmpeg-x64.dll";
     private static final int FIXTURE_BYTES = 256 * 1024;
@@ -231,17 +231,17 @@ public final class HostAbiProbe {
         check("PlaybackService.onPlayerSet", onPlayerSet.getReturnType() == void.class
                 && !Modifier.isStatic(onPlayerSet.getModifiers()), "void onPlayerSet(PiscesPlayer)");
         Class<?> simple = service.getSuperclass();
-        check("PlaybackService.superclass", "androidx.compose.ui.\u0cbd".equals(simple.getName()),
-                "androidx.compose.ui.U+0CBD");
+        check("PlaybackService.superclass", "androidx.compose.ui.\u0f47".equals(simple.getName()),
+                "androidx.compose.ui.U+0F47");
         Method getPlayer = simple.getMethod("getPlayer");
         check("PlaybackService.getPlayer", getPlayer.getReturnType() == player, "PiscesPlayer getPlayer()");
 
-        Method current = player.getMethod("\u0796");
+        Method current = player.getMethod("\u0797");
         check("PiscesPlayer.currentItem", current.getReturnType() == item,
-                "PiscesMediaItem current() [U+0796]");
-        Method loaded = player.getDeclaredMethod("\u07a3");
+                "PiscesMediaItem current() [U+0797]");
+        Method loaded = player.getDeclaredMethod("\u07a4");
         check("PiscesPlayer.onLoaded", loaded.getReturnType() == void.class
-                && !Modifier.isStatic(loaded.getModifiers()), "void U+07A3()");
+                && !Modifier.isStatic(loaded.getModifiers()), "void U+07A4()");
     }
 
     // ------------------------------------------------------------ interceptor

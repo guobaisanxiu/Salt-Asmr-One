@@ -53,14 +53,18 @@ public final class NativeUi implements AutoCloseable {
     public static final String ROUTE_ID = PLUGIN_ID + "/native/asmr";
     /** 宿主用于插件页面的路由类。 */
     public static final String MOD_ROUTE = "com.xuncorp.voxzen.ui.navigation.ScreenRoute$ModConfigContent";
-    /** 宿主侧边栏条目包装类。 */
-    public static final String ROUTE_ITEM = "androidx.compose.ui.\u02ad$\u052a";
+    /** 宿主侧边栏条目包装类（1.21.0：ୡ$Ԫ，getter Ԩ() 返回 ScreenRoute）。 */
+    public static final String ROUTE_ITEM = "androidx.compose.ui.\u0b61$\u052a";
     /** 宿主侧边栏渲染函数所属类。 */
-    public static final String SIDEBAR = "androidx.compose.ui.\u09dd";
+    public static final String SIDEBAR = "androidx.compose.ui.\u03eb";
     /** 宿主侧边栏条目 lambda 类（Hook 调用点）。 */
     public static final String SIDEBAR_CALL = SIDEBAR + "$\u052f";
-    /** 原生 UI 指纹文件（1.20.0 Windows/Steam）。 */
-    public static final String PROFILE_RESOURCE = "/host-profiles/windows-steam-1.20.0-ui.properties";
+    /** 原生行组件与样式 CompositionLocal 所属类（1.21.0）。 */
+    public static final String NATIVE_ROW = "androidx.compose.ui.\u04d7";
+    /** 标题栏度量（caption 宽高 / 标题栏高度）所属类（1.21.0）。 */
+    public static final String METRICS = "androidx.compose.ui.\u029b";
+    /** 原生 UI 指纹文件（1.21.0 Windows/Steam）。 */
+    public static final String PROFILE_RESOURCE = "/host-profiles/windows-steam-1.21.0-ui.properties";
 
     /** 宿主 SaltTheme 的只读调色板/字体/形状快照，供 Kotlin 页面使用。 */
     public record Palette(TextStyle main, TextStyle sub, long text, long secondary, long background,
@@ -144,7 +148,7 @@ public final class NativeUi implements AutoCloseable {
         this.navigateMethod = navigatorClass.getMethod("navigate", screenRoute);
         this.backStackMethod = navigatorClass.getMethod("getNavBackStack");
 
-        Class<?> style = type(host, "androidx.compose.ui.\u060b");
+        Class<?> style = type(host, NATIVE_ROW);
         this.nativeRow = Arrays.stream(style.getMethods())
                 .filter(method -> method.getName().equals("\u037f") && method.getParameterCount() == 11)
                 .findFirst().orElseThrow(() -> new NoSuchMethodException("缺少 Salt 原生行组件"));
@@ -250,13 +254,7 @@ public final class NativeUi implements AutoCloseable {
             Class<?> caption = type(host, SidebarBridge.CAPTION);
             caption.getMethod("\u037f", Function0.class, String.class, Modifier.class, boolean.class,
                     String.class, float.class, Function3.class, Composer.class, int.class, int.class);
-            type(host, SidebarBridge.TOGGLE);
-            type(host, SidebarBridge.WINDOW);
-            type(host, SidebarBridge.TITLEBAR).getMethod("\u037f", type(host, SidebarBridge.TITLE_PARAMETERS.get(0)),
-                    type(host, SidebarBridge.TITLE_PARAMETERS.get(1)),
-                    type(host, SidebarBridge.TITLE_PARAMETERS.get(2)), Modifier.class, Composer.class,
-                    int.class, int.class);
-            Class<?> metrics = type(host, "androidx.compose.ui.\u021a");
+            Class<?> metrics = type(host, METRICS);
             metrics.getMethod("\u052a");
             metrics.getMethod("\u0529");
             metrics.getMethod("\u037f");
@@ -279,7 +277,7 @@ public final class NativeUi implements AutoCloseable {
                     || dimens.getMethod("getPadding-D9Ej5fM").getReturnType() != float.class) {
                 throw new IOException("宿主主题字体/形状/间距签名变化");
             }
-            Class<?> rowOwner = type(host, "androidx.compose.ui.\u060b");
+            Class<?> rowOwner = type(host, NATIVE_ROW);
             Arrays.stream(rowOwner.getMethods())
                     .filter(method -> method.getName().equals("\u037f") && method.getParameterCount() == 11)
                     .findFirst().orElseThrow(() -> new IOException("缺少 Salt 原生行组件"));

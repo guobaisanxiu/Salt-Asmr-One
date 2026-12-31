@@ -34,7 +34,7 @@ import java.util.TreeSet;
  *
  * <p>用宿主 class 归档作为只读 classpath，校验：</p>
  * <ul>
- *   <li>1.20.0 Windows/Steam 原生 UI 指纹（21 个宿主 class 的 SHA-256）；</li>
+ *   <li>1.21.0 Windows/Steam 原生 UI 指纹（21 个宿主 class 的 SHA-256）；</li>
  *   <li>页面内容 lambda 单例 / {@code _block} 替换入口；</li>
  *   <li>标题栏 caption / titlebar 追加 Hook 的目标类、方法、参数列表与度量；</li>
  *   <li>Navigator / LocalNavigator / 插件页面路由构造器；</li>
@@ -56,7 +56,7 @@ import java.util.TreeSet;
  */
 public final class NativeUiAbiProbe {
 
-    private static final String PROFILE = "/host-profiles/windows-steam-1.20.0-ui.properties";
+    private static final String PROFILE = "/host-profiles/windows-steam-1.21.0-ui.properties";
     private static final String SINGLETON = PageContentBinding.SINGLETON;
     private static final String GETTER = PageContentBinding.GETTER;
     private static final String LAMBDA = PageContentBinding.LAMBDA;
@@ -65,9 +65,6 @@ public final class NativeUiAbiProbe {
     private static final String SIDEBAR = NativeUi.SIDEBAR;
     private static final String SIDEBAR_CALL = NativeUi.SIDEBAR_CALL;
     private static final String CAPTION = SidebarBridge.CAPTION;
-    private static final String TOGGLE = SidebarBridge.TOGGLE;
-    private static final String TITLEBAR = SidebarBridge.TITLEBAR;
-    private static final String WINDOW = SidebarBridge.WINDOW;
 
     private static int checks;
     private static int failures;
@@ -110,7 +107,7 @@ public final class NativeUiAbiProbe {
         check("const.mod-route", names.contains(MOD_ROUTE), esc(MOD_ROUTE));
         check("const.page-singleton", names.contains(SINGLETON), esc(SINGLETON));
         check("const.page-lambda", names.contains(LAMBDA), esc(LAMBDA));
-        check("const.native-row", names.contains("androidx.compose.ui.\u060b"), "androidx.compose.ui.\\u060B");
+        check("const.native-row", names.contains(NativeUi.NATIVE_ROW), esc(NativeUi.NATIVE_ROW));
         check("const.nav-host", names.contains("com.xuncorp.voxzen.ui.navigation.AppNavigationKt"),
                 "AppNavigationKt");
         check("const.navigator", names.contains("com.xuncorp.voxzen.ui.navigation.Navigator"), "Navigator");
@@ -169,27 +166,10 @@ public final class NativeUiAbiProbe {
             check("sidebar.caption-parameters", item != null,
                     "10-parameter caption item used by the anchor hook");
         }
-        Class<?> toggle = loadClass(loader, TOGGLE);
-        check("sidebar.toggle", toggle != null, esc(TOGGLE));
-        Class<?> titlebar = loadClass(loader, TITLEBAR);
-        check("sidebar.titlebar", titlebar != null, esc(TITLEBAR));
-        if (titlebar != null) {
-            Class<?> composer = loadClass(loader, "androidx.compose.runtime.Composer");
-            Class<?> modifier = loadClass(loader, "androidx.compose.ui.Modifier");
-            Class<?> p0 = loadClass(loader, SidebarBridge.TITLE_PARAMETERS.get(0));
-            Class<?> p1 = loadClass(loader, SidebarBridge.TITLE_PARAMETERS.get(1));
-            Class<?> p2 = loadClass(loader, SidebarBridge.TITLE_PARAMETERS.get(2));
-            Method title = method(titlebar, "\u037f", p0, p1, p2, modifier, composer, int.class, int.class);
-            check("sidebar.titlebar-parameters", title != null && title.getReturnType() == void.class,
-                    "titlebar(TITLE_PARAMETERS, Modifier, Composer, int, int)");
-        }
-        check("sidebar.window", loadClass(loader, WINDOW) != null, esc(WINDOW));
         check("sidebar.parameter-list", SidebarBridge.PARAMETERS.size() == 10,
                 SidebarBridge.PARAMETERS.size() + "/10");
-        check("sidebar.title-parameter-list", SidebarBridge.TITLE_PARAMETERS.size() == 4,
-                SidebarBridge.TITLE_PARAMETERS.size() + "/4");
-        Class<?> metrics = loadClass(loader, "androidx.compose.ui.\u021a");
-        check("sidebar.metrics-class", metrics != null, "androidx.compose.ui.\\u021A");
+        Class<?> metrics = loadClass(loader, NativeUi.METRICS);
+        check("sidebar.metrics-class", metrics != null, esc(NativeUi.METRICS));
         if (metrics != null) {
             Method width = method(metrics, "\u052a");
             Method height = method(metrics, "\u0529");
@@ -313,8 +293,8 @@ public final class NativeUiAbiProbe {
         // ------------------------------------------------------------------
         // 原生行 / 文本 / 画布
         // ------------------------------------------------------------------
-        Class<?> rowOwner = loadClass(loader, "androidx.compose.ui.\u060b");
-        check("native.row-owner", rowOwner != null, "androidx.compose.ui.\\u060B");
+        Class<?> rowOwner = loadClass(loader, NativeUi.NATIVE_ROW);
+        check("native.row-owner", rowOwner != null, esc(NativeUi.NATIVE_ROW));
         if (rowOwner != null) {
             Method row = null;
             for (Method candidate : rowOwner.getMethods()) {

@@ -2,9 +2,10 @@
 
 在 Salt Player for Windows（SPW）中打开 ASMR.ONE 页面，浏览、搜索并播放 ASMR.ONE 音声作品。
 
-- 当前版本：**0.2.8**
-- 平台：Windows；Salt Player for Windows（SPW）1.20.0
+- 当前版本：**0.2.9**
+- 平台：Windows；Salt Player for Windows（SPW）1.21.0
 - 入口：SPW 侧边栏的 ASMR.ONE 图标，或插件配置页的「打开 ASMR.ONE」
+- 更新日志：[CHANGELOG.md](CHANGELOG.md)
 
 ## 功能
 
@@ -33,7 +34,7 @@
 ## 安装
 
 1. 打开 Salt Player：**创意工坊 → 模组管理 → 导入模组**。
-2. 选择 `build/libs/plugin-io.github.saltasmr.asmrone-0.2.8.spmod`。
+2. 选择 `build/libs/plugin-io.github.saltasmr.asmrone-0.2.9.spmod`。
 3. 在模组操作菜单中启用插件，并授予 **`class-transform`** 权限。
 4. 重启 Salt Player。
 5. 从侧边栏的 ASMR.ONE 图标进入页面，或在插件配置页点击「打开 ASMR.ONE」。
@@ -46,7 +47,7 @@
 ## 依赖
 
 - Windows 10 / 11。
-- Salt Player for Windows（SPW）**1.20.0**。
+- Salt Player for Windows（SPW）**1.21.0**。
 - 无需额外安装运行时；插件随 Salt 的 Java 环境运行。
 - 从源码构建时需要 JDK 25（见文末「构建与验证」）。
 
@@ -93,12 +94,12 @@
 
 ```powershell
 ./build.ps1
-# 产物：build/libs/plugin-io.github.saltasmr.asmrone-0.2.8.spmod
+# 产物：build/libs/plugin-io.github.saltasmr.asmrone-0.2.9.spmod
 ./verify.ps1            # 含联网检查；离线可用 -SkipLive
 ```
 
-- 0.2.8 构建：60 Java + 5 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.8.spmod`（999,482 字节 / 976.1 KB），exit 0。
-- 0.2.8 验证：PASS 1642 / FAIL 0（HostAbiProbe 157、AsmrOfflineContractTest 540、DetailCacheContractTest 47、PluginHarnessTest 63 checks 等全部通过）。
+- 0.2.9 构建：60 Java + 5 Kotlin/Compose + 4 资源 → `plugin-io.github.saltasmr.asmrone-0.2.9.spmod`（999,257 字节 / 975.8 KB），exit 0。
+- 0.2.9 验证：PASS 1686 / FAIL 0（HostAbiProbe 157、NativeUiAbiProbe 330、AsmrOfflineContractTest 540、DetailCacheContractTest 47、PluginHarnessTest 63 checks 等全部通过）。
 
 ## 开源与许可
 

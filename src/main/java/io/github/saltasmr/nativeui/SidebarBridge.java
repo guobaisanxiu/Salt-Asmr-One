@@ -28,7 +28,7 @@ import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function3;
 
 /**
- * Salt 原生标题栏/侧边栏注入点（Salt Player 1.20.0 Windows/Steam）。
+ * Salt 原生侧边栏注入点（Salt Player 1.21.0 Windows/Steam）。
  *
  * <p>三个 Hook，全部是“调用点之后追加内容”，不替换宿主原有界面：</p>
  * <ol>
@@ -37,23 +37,13 @@ import kotlin.jvm.functions.Function3;
  *   <li>{@link #SIDEBAR} 的“音乐库”条目之后追加一个 ASMR.ONE 原生行（侧边栏展开模式下可见）。</li>
  * </ol>
  *
- * <p>混淆名、方法名、参数列表全部与参考实现 1.20.0 profile 一致；宿主 class 归档 SHA-256 已经
+ * <p>混淆名、方法名、参数列表全部与 1.21.0 profile 一致；宿主 class 归档 SHA-256 已经
  * 校验（{@link NativeUi#verify(ClassLoader)}）。</p>
  */
 public final class SidebarBridge implements AutoCloseable {
 
     /** 标题栏内的 caption 条目（侧边栏折叠按钮由它渲染）。 */
     public static final String CAPTION = "com.xuncorp.voxzen.ui.component.\u0529";
-    /** 侧边栏折叠/展开按钮 composable。 */
-    public static final String TOGGLE = "androidx.compose.ui.\u0162";
-    /** 窗口标题栏。 */
-    public static final String TITLEBAR = "androidx.compose.ui.\u04b9";
-    /** 窗口内容 composable（TITLEBAR 的调用方）。 */
-    public static final String WINDOW = "androidx.compose.ui.\u090e";
-    /** TITLEBAR 方法的参数类型（不含 Composer 与 mask）。 */
-    public static final List<String> TITLE_PARAMETERS = List.of(
-            "androidx.compose.ui.\u10fa", "androidx.compose.ui.\u0177",
-            "androidx.compose.ui.\u05d4", "androidx.compose.ui.Modifier");
     /** CAPTION 方法的参数类型（不含 Composer 与 mask）。 */
     public static final List<String> PARAMETERS = List.of(
             "kotlin.jvm.functions.Function0", "java.lang.String",
@@ -92,7 +82,7 @@ public final class SidebarBridge implements AutoCloseable {
         Class<?> caption = type(host, CAPTION);
         this.iconCaption = caption.getMethod("\u037f", Function0.class, String.class, Modifier.class,
                 boolean.class, String.class, float.class, Function3.class, Composer.class, int.class, int.class);
-        Class<?> metrics = type(host, "androidx.compose.ui.\u021a");
+        Class<?> metrics = type(host, NativeUi.METRICS);
         this.captionWidth = (float) metrics.getMethod("\u052a").invoke(null);
         this.captionHeight = (float) metrics.getMethod("\u0529").invoke(null);
         this.titleHeight = (float) metrics.getMethod("\u037f").invoke(null);

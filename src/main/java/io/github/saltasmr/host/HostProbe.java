@@ -28,13 +28,13 @@ import java.util.TreeMap;
  * verified together with the exact reflective entry points used by this plugin.
  */
 public final class HostProbe {
-    public static final String PROFILE_RESOURCE = "/host-profiles/windows-steam-1.20.0.properties";
+    public static final String PROFILE_RESOURCE = "/host-profiles/windows-steam-1.21.0.properties";
     public static final String ITEM = "com.xuncorp.pisces.PiscesMediaItem";
     public static final String PLAYER = "com.xuncorp.pisces.PiscesPlayer";
     public static final String ENGINE = "com.xuncorp.pisces.\u0529";
     public static final String CONTROLLER = "com.xuncorp.voxzen.service.PlaybackController";
     public static final String SERVICE = "com.xuncorp.voxzen.service.PlaybackService";
-    public static final String SERVICE_SIMPLE = "androidx.compose.ui.\u0cbd";
+    public static final String SERVICE_SIMPLE = "androidx.compose.ui.\u0f47";
     public static final String INTERCEPTOR = "com.xuncorp.pisces.bass.BassStreamInterceptor";
     public static final String PLATFORM_CONTEXT = "com.xuncorp.pisces.PlatformContext";
     public static final String STREAM = "com.xuncorp.voxzen.cast.HttpRangeBassStream";
@@ -283,27 +283,27 @@ public final class HostProbe {
             checks.add(new Check("PlaybackService.onPlayerSet", true, "void onPlayerSet(PiscesPlayer)"));
             checks.add(new Check("PlaybackService.getPlayer", true, "PiscesPlayer getPlayer()"));
 
-            Method currentItem = method(player, "\u0796", item);
-            Method state = player.getMethod("\u0798");
+            Method currentItem = method(player, "\u0797", item);
+            Method state = player.getMethod("\u0799");
             if (!state.getReturnType().isEnum() || Modifier.isStatic(state.getModifiers())) {
                 throw new IllegalStateException("PiscesPlayer state changed");
             }
-            Method playCommand = method(player, "\u07fe", Object.class);
-            method(player, "\u07ff", Object.class);
+            Method playCommand = method(player, "\u07ff", Object.class);
             method(player, "\u0860", Object.class);
             method(player, "\u0861", Object.class);
             method(player, "\u0862", Object.class);
             method(player, "\u0863", Object.class);
+            method(player, "\u0864", Object.class);
             method(player, "\u0529", Object.class, long.class);
             method(player, "\u052a", Object.class, long.class);
             method(player, "\u0529", Object.class, item);
             method(player, "\u0588", Object.class, continuation);
-            Method loaded = player.getDeclaredMethod("\u07a3");
+            Method loaded = player.getDeclaredMethod("\u07a4");
             if (loaded.getReturnType() != void.class || Modifier.isStatic(loaded.getModifiers())) {
                 throw new IllegalStateException("PiscesPlayer loaded callback changed");
             }
             checks.add(new Check("PiscesPlayer.callbacks", true,
-                    "\\u0796 current, \\u0798 state, \\u07fe play, \\u07a3 onLoaded"));
+                    "\\u0797 current, \\u0799 state, \\u07ff play, \\u07a4 onLoaded"));
 
             if (!interceptor.isInterface()) {
                 throw new IllegalStateException("BassStreamInterceptor is not an interface");
@@ -317,8 +317,8 @@ public final class HostProbe {
                 throw new IllegalStateException("Pisces engine superclass changed");
             }
             Field propertiesField = engine.getDeclaredField("\u0528");
-            Field coordinatorField = engine.getDeclaredField("\u0786");
-            Field hashField = engine.getDeclaredField("\u0789");
+            Field coordinatorField = engine.getDeclaredField("\u0788");
+            Field hashField = engine.getDeclaredField("\u078b");
             if (!propertiesField.trySetAccessible() || !coordinatorField.trySetAccessible()
                     || !hashField.trySetAccessible()) {
                 throw new IllegalStateException("Pisces engine interceptor owners inaccessible");

@@ -7,3 +7,10 @@ build/
 hs_err_pid*.log
 references/
 archive/
+# 内部开发文档：仅本地保留，不上传 GitHub
+docs/HANDOVER.md
+docs/VERIFICATION.md
+docs/HOST_ABI_REPORT.md
+docs/AUTH_LYRICS.md
+docs/ASMR_API.md
+docs/PLUGIN_UI.md

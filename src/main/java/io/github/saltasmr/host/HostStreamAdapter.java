@@ -251,9 +251,9 @@ public final class HostStreamAdapter implements StreamBinding {
         Class<?> player = bassPlayer.getClass();
         Object properties = read(bassPlayer, player.getDeclaredField("\u0528"));
         // Salt 1.20 relocated the Morvanium stream factory into the playback coordinator.
-        Object coordinator = read(bassPlayer, player.getDeclaredField("\u0786"));
+        Object coordinator = read(bassPlayer, player.getDeclaredField("\u0788"));
         Object morvanium = read(coordinator, coordinator.getClass().getDeclaredField("\u0528"));
-        Object hash = read(bassPlayer, player.getDeclaredField("\u0789"));
+        Object hash = read(bassPlayer, player.getDeclaredField("\u078b"));
         ReversibleInterceptorLists transaction = ReversibleInterceptorLists.install(List.of(
                 ReversibleInterceptorLists.field(properties, properties.getClass().getDeclaredField("\u052f")),
                 ReversibleInterceptorLists.field(morvanium, morvanium.getClass().getDeclaredField("\u0529")),

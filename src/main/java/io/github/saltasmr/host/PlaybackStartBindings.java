@@ -51,12 +51,12 @@ final class PlaybackStartBindings implements AutoCloseable {
         this.authorized = authorized;
         this.host = HostEngineLink.nativeHost(loader, profile);
         Class<?> player = Class.forName(HostProbe.PLAYER, false, loader);
-        this.current = player.getMethod("\u0796");
-        this.play = player.getMethod("\u07fe");
+        this.current = player.getMethod("\u0797");
+        this.play = player.getMethod("\u07ff");
         this.identity = Class.forName(HostProbe.ITEM, false, loader).getMethod(HostProbe.ID);
-        player.getDeclaredMethod("\u07a3");
+        player.getDeclaredMethod("\u07a4");
         try {
-            handles.add(hooks.hookMethod(HostProbe.PLAYER, "\u07a3", List.of(), new MethodHook() {
+            handles.add(hooks.hookMethod(HostProbe.PLAYER, "\u07a4", List.of(), new MethodHook() {
                 @Override
                 public void after(MethodHookParam call) {
                     if (call.getThrowable() != null) return;
@@ -89,7 +89,7 @@ final class PlaybackStartBindings implements AutoCloseable {
             handles.add(hooks.hookMethod(HostProbe.CONTROLLER, "seekTo", List.of("long"), cancel));
             handles.add(hooks.hookMethod(HostProbe.CONTROLLER, "seekToQueued", List.of("long"), cancel));
             // A queued native pause/stop also wins if it reaches the player after submission.
-            for (String action : List.of("\u07ff", "\u0860")) {
+            for (String action : List.of("\u0860", "\u0861")) {
                 handles.add(hooks.hookMethod(HostProbe.PLAYER, action, List.of(), cancel));
             }
             handles.add(hooks.hookMethod(HostProbe.PLAYER, "\u052a", List.of("long"), cancel));

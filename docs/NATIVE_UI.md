@@ -1,4 +1,4 @@
-# ASMR.ONE 页面使用说明（0.2.8）
+# ASMR.ONE 页面使用说明（0.2.9）
 
 在 Salt Player for Windows（SPW）中，通过侧边栏的 ASMR.ONE 入口打开 ASMR.ONE 页面，浏览、搜索、
 播放和管理 ASMR.ONE 作品。页面跟随 Salt 的深色 / 浅色主题。
@@ -189,7 +189,7 @@
 
 ## 已知限制
 
-- 仅支持 Windows 与 Salt Player for Windows（SPW）1.20.0。
+- 仅支持 Windows 与 Salt Player for Windows（SPW）1.21.0。
 - 需要 `class-transform` 权限；权限被撤销后页面停止工作。
 - 媒体地址有时效，长时间停放后播放旧队列可能失败，重新打开详情再播放即可。
 - 服务端不提供 R18 过滤参数（总数仍含 R18）；「年龄分级」排序仅改变排序，不做过滤。

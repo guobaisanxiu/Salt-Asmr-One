@@ -964,7 +964,7 @@ public final class AsmrService implements AutoCloseable {
                 return opened;
             } catch (Throwable failure) {
                 lastPlaybackFailure = "宿主播放接口不可用：" + AsmrErrors.describe(failure)
-                        + "。请确认已安装匹配的 Salt Player（1.20.0）并授予 class-transform 权限后重试。";
+                        + "。请确认已安装匹配的 Salt Player（1.21.0）并授予 class-transform 权限后重试。";
                 throw new IOException(lastPlaybackFailure, AsmrErrors.unwrap(failure));
             }
         }
